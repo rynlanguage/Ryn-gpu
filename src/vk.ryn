@@ -106,6 +106,9 @@ const ST_OUTSTANDING: u64 = 40
 // Descriptor sets a batch can hold (one per dispatch recorded into it).
 const BATCH_SETS: u32 = 256
 
+// Most storage buffers one kernel can bind.
+const MAX_BINDINGS: u32 = 8
+
 // Pipeline stage and access flags used by the barriers of a batch.
 const STAGE_TRANSFER: u32 = 4096
 const STAGE_COMPUTE_AND_TRANSFER: u32 = 6144
@@ -156,6 +159,7 @@ pub struct Compute {
     pub state: *u8,
     pub device: u64,
     pub queue: u64,
+    pub bindings: u32,
     pub shader: u64,
     pub set_layout: u64,
     pub pipeline_layout: u64,
@@ -173,6 +177,7 @@ pub struct Plan {
     pub pipeline: u64,
     pub layout: u64,
     pub set_layout: u64,
+    pub bindings: u32,
 }
 
 // A command buffer that records several dispatches and copies, with barriers between them, and is
@@ -759,7 +764,7 @@ extend Gpu {
 
         size_info := arena.alloc_bytes(8, 8) as u64
         memory::put32(size_info, 0, 7)
-        memory::put32(size_info, 4, BATCH_SETS)
+        memory::put32(size_info, 4, BATCH_SETS * MAX_BINDINGS)
         desc_pool_info := arena.alloc_bytes(40, 8) as u64
         memory::zero(desc_pool_info, 40)
         memory::put32(desc_pool_info, 0, 33)
@@ -864,9 +869,9 @@ extend Gpu {
         return vk_error(wait(device, 1, fence, 1, WAIT_FOREVER), "vkWaitForFences")
     }
 
-    // A compute pipeline for SPIR-V module `code` (`size` bytes), entry point "main", one storage buffer
-    // at set 0, binding 0.
-    pub fun compute(self, code: *u8, size: u64) -> Compute {
+    // A compute pipeline for SPIR-V module `code` (`size` bytes), entry point "main", with `bindings` storage buffers
+    // in descriptor set 0 at bindings 0 .. bindings-1.
+    pub fun compute_bindings(self, code: *u8, size: u64, bindings: u32) -> Compute {
         table := self.table as u64
         device := self.device
         mut c := Compute {
@@ -874,6 +879,7 @@ extend Gpu {
             state: self.state,
             device: device,
             queue: self.queue,
+            bindings: bindings,
             shader: 0,
             set_layout: 0,
             pipeline_layout: 0,
@@ -887,6 +893,10 @@ extend Gpu {
         }
         when !self.ok() {
             c.error = String("the gpu is not open")
+            return c
+        }
+        when bindings == 0 || bindings > MAX_BINDINGS {
+            c.error = String("a kernel takes 1 to 8 storage buffers")
             return c
         }
         mut arena := arena::Arena::with_capacity(4096)
@@ -905,16 +915,24 @@ extend Gpu {
         c.shader = memory::get64(out, 0)
         add_to(self.state as u64, ST_OUTSTANDING, 1)
 
-        binding := arena.alloc_bytes(24, 8) as u64
-        memory::zero(binding, 24)
-        memory::put32(binding, 4, 7)   // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-        memory::put32(binding, 8, 1)
-        memory::put32(binding, 12, 32) // VK_SHADER_STAGE_COMPUTE_BIT
+        // One storage buffer binding per buffer the kernel names, all visible to the compute stage.
+        count := bindings as u64
+        layout_bindings := arena.alloc_bytes(count * 24, 8) as u64
+        memory::zero(layout_bindings, count * 24)
+        mut b: u64 = 0
+        while b < count {
+            entry := layout_bindings + b * 24
+            memory::put32(entry, 0, b as u32)
+            memory::put32(entry, 4, 7)    // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            memory::put32(entry, 8, 1)
+            memory::put32(entry, 12, 32)  // VK_SHADER_STAGE_COMPUTE_BIT
+            b += 1
+        }
         layout_info := arena.alloc_bytes(32, 8) as u64
         memory::zero(layout_info, 32)
         memory::put32(layout_info, 0, 32)
-        memory::put32(layout_info, 20, 1)
-        memory::put64(layout_info, 24, binding)
+        memory::put32(layout_info, 20, bindings)
+        memory::put64(layout_info, 24, layout_bindings)
         create_set_layout := fn_at(table, S_CREATE_SET_LAYOUT) as Fn4
         c.error = vk_error(create_set_layout(device, layout_info, 0, out), "vkCreateDescriptorSetLayout")
         when !c.error.is_empty() {
@@ -953,9 +971,10 @@ extend Gpu {
         }
         c.pipeline = memory::get64(out, 0)
 
+        // One descriptor set, holding one storage descriptor per binding.
         pool_size := arena.alloc_bytes(8, 8) as u64
         memory::put32(pool_size, 0, 7)
-        memory::put32(pool_size, 4, 1)
+        memory::put32(pool_size, 4, bindings)
         pool_info := arena.alloc_bytes(40, 8) as u64
         memory::zero(pool_info, 40)
         memory::put32(pool_info, 0, 33)
@@ -1017,26 +1036,56 @@ extend Gpu {
         c.fence = memory::get64(out, 0)
         return c
     }
-}
 
-// Points the storage binding 0 of descriptor set `set` at `size` bytes of the buffer `handle`.
-fun write_set(table: u64, device: u64, set: u64, handle: u64, size: u64) {
-    mut arena := arena::Arena::with_capacity(256)
-    buffer_info := arena.alloc_bytes(24, 8) as u64
-    memory::zero(buffer_info, 24)
-    memory::put64(buffer_info, 0, handle)
-    memory::put64(buffer_info, 16, size)
-    write := arena.alloc_bytes(64, 8) as u64
-    memory::zero(write, 64)
-    memory::put32(write, 0, 35)
-    memory::put64(write, 16, set)
-    memory::put32(write, 32, 1)
-    memory::put32(write, 36, 7)
-    memory::put64(write, 48, buffer_info)
+    // A pipeline with one storage buffer, see `compute_bindings`.
+    pub fun compute(self, code: *u8, size: u64) -> Compute {
+        return self.compute_bindings(code, size, 1)
+    }
+
+    // A pipeline for SPIR-V `words` built in Ryn (see src/kernels.ryn), with `bindings` storage buffers.
+    pub fun compute_words(self, words: Vec<u32>, bindings: u32) -> Compute {
+        count := words.len()
+        block := memory::alloc(count * 4)
+        when block == 0 {
+            mut failed := self.compute_bindings(null, 0, bindings)
+            failed.error = String("out of memory for the SPIR-V words")
+            return failed
+        }
+        mut i: u64 = 0
+        while i < count {
+            memory::put32(block, i * 4, words[i])
+            i += 1
+        }
+        c := self.compute_bindings(block as *u8, count * 4, bindings)
+        memory::release(block)
+        return c
+    }
+}
+// Points the storage bindings 0, 1, ... of descriptor set `set` at `sizes[i]` bytes of the buffer `handles[i]`.
+fun write_set(table: u64, device: u64, set: u64, handles: Vec<u64>, sizes: Vec<u64>) {
+    count := handles.len()
+    mut arena := arena::Arena::with_capacity(count * 88 + 64)
+    infos := arena.alloc_bytes(count * 24, 8) as u64
+    writes := arena.alloc_bytes(count * 64, 8) as u64
+    memory::zero(infos, count * 24)
+    memory::zero(writes, count * 64)
+    mut i: u64 = 0
+    while i < count {
+        info := infos + i * 24
+        memory::put64(info, 0, handles[i])
+        memory::put64(info, 16, sizes[i])
+        write := writes + i * 64
+        memory::put32(write, 0, 35)
+        memory::put64(write, 16, set)
+        memory::put32(write, 24, i as u32)
+        memory::put32(write, 32, 1)
+        memory::put32(write, 36, 7)
+        memory::put64(write, 48, info)
+        i += 1
+    }
     update := fn_at(table, S_UPDATE_DESC_SETS) as Fn5
-    update(device, 1, write, 0, 0)
+    update(device, count, writes, 0, 0)
 }
-
 // Records a memory barrier: work in `src_stage` that used `src_access` completes before work in
 // `dst_stage` that uses `dst_access` starts. Covers every buffer, so it needs no buffer handles.
 fun record_barrier(table: u64, command: u64, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) {
@@ -1150,29 +1199,23 @@ extend Compute {
 
     // The handles a batch needs to record this kernel.
     pub fun plan(self) -> Plan {
-        return Plan { pipeline: self.pipeline, layout: self.pipeline_layout, set_layout: self.set_layout }
+        return Plan { pipeline: self.pipeline, layout: self.pipeline_layout, set_layout: self.set_layout, bindings: self.bindings }
     }
 
-    // Binds the storage buffer `handle` (`size` bytes) to the kernel, runs `groups` workgroups of 64
-    // invocations and waits until the GPU has finished. Returns "" on success, else the error.
-    pub fun run(self, handle: u64, size: u64, groups: u64) -> String {
+    // Binds the storage buffers `handles` (`sizes[i]` bytes each) to the kernel's bindings 0, 1, ..., runs `groups`
+    // workgroups of 64 invocations and waits until the GPU has finished. Returns "" on success, else the error.
+    pub fun run_all(self, handles: Vec<u64>, sizes: Vec<u64>, groups: u64) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        when handles.len() != (self.bindings as u64) || sizes.len() != handles.len() {
+            return String("the kernel takes one size and one handle per binding")
+        }
         table := self.table as u64
         device := self.device
         mut arena := arena::Arena::with_capacity(1024)
 
-        buffer_info := arena.alloc_bytes(24, 8) as u64
-        memory::zero(buffer_info, 24)
-        memory::put64(buffer_info, 0, handle)
-        memory::put64(buffer_info, 16, size)
-        write := arena.alloc_bytes(64, 8) as u64
-        memory::zero(write, 64)
-        memory::put32(write, 0, 35)
-        memory::put64(write, 16, self.set)
-        memory::put32(write, 32, 1)
-        memory::put32(write, 36, 7)
-        memory::put64(write, 48, buffer_info)
-        update := fn_at(table, S_UPDATE_DESC_SETS) as Fn5
-        update(device, 1, write, 0, 0)
+        write_set(table, device, self.set, handles, sizes)
 
         fence := arena.alloc_bytes(8, 8) as u64
         memory::put64(fence, 0, self.fence)
@@ -1222,6 +1265,15 @@ extend Compute {
         wait := fn_at(table, S_WAIT_FENCES) as Fn5
         return vk_error(wait(device, 1, fence, 1, WAIT_FOREVER), "vkWaitForFences")
     }
+
+    // Binds the storage buffer `handle` (`size` bytes) to a one-binding kernel and runs it, see `run_all`.
+    pub fun run(self, handle: u64, size: u64, groups: u64) -> String {
+        mut handles: Vec<u64> = Vec()
+        handles.push(handle)
+        mut sizes: Vec<u64> = Vec()
+        sizes.push(size)
+        return self.run_all(handles, sizes, groups)
+    }
 }
 
 extend Batch {
@@ -1237,9 +1289,9 @@ extend Batch {
         return wait_fence(self.table as u64, self.device, self.fence, 0) == 0
     }
 
-    // Records a dispatch of `plan` over the storage buffer `handle` (`size` bytes), `groups` workgroups
-    // of 64 invocations. A barrier after it orders its writes before later dispatches and copies.
-    pub fun dispatch(mut self, plan: Plan, handle: u64, size: u64, groups: u64) -> String {
+    // Records a dispatch of `plan` over the storage buffers `handles` (`sizes[i]` bytes each, bindings 0, 1, ...),
+    // `groups` workgroups of 64 invocations. A barrier after it orders its writes before later dispatches and copies.
+    pub fun dispatch_all(mut self, plan: Plan, handles: Vec<u64>, sizes: Vec<u64>, groups: u64) -> String {
         when !self.ok() {
             return self.error.clone()
         }
@@ -1249,6 +1301,9 @@ extend Batch {
         when self.next_set >= BATCH_SETS {
             self.error = String("the batch has no descriptor sets left")
             return self.error.clone()
+        }
+        when handles.len() != (plan.bindings as u64) || sizes.len() != handles.len() {
+            return String("the kernel takes one size and one handle per binding")
         }
         table := self.table as u64
         device := self.device
@@ -1271,7 +1326,7 @@ extend Batch {
         }
         set := memory::get64(out, 0)
         self.next_set += 1
-        write_set(table, device, set, handle, size)
+        write_set(table, device, set, handles, sizes)
 
         bind_pipeline := fn_at(table, S_CMD_BIND_PIPELINE) as Fn3
         bind_pipeline(self.command, 1, plan.pipeline)
@@ -1287,6 +1342,14 @@ extend Batch {
         return String("")
     }
 
+    // Records a dispatch over one storage buffer, see `dispatch_all`.
+    pub fun dispatch(mut self, plan: Plan, handle: u64, size: u64, groups: u64) -> String {
+        mut handles: Vec<u64> = Vec()
+        handles.push(handle)
+        mut sizes: Vec<u64> = Vec()
+        sizes.push(size)
+        return self.dispatch_all(plan, handles, sizes, groups)
+    }
     // Records a copy of `size` bytes from buffer `source` to buffer `target`. A barrier after it makes the
     // copied data visible to later dispatches and copies.
     pub fun copy(mut self, source: u64, target: u64, size: u64) -> String {

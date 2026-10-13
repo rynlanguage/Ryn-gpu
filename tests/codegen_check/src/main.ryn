@@ -1,0 +1,97 @@
+// Kernels generated in Ryn (src/kernels.ryn), run on the GPU:
+//   add_one:   values[i] = 2 * values[i] + 1 over one buffer, run synchronously;
+//   scale_add: out[i] = 3 * a[i] + b[i] over three buffers, run in a batch with dispatch_all.
+// Both use one invocation per element and a workgroup count that rounds up, so the guard
+// `i < length` inside the kernels is exercised by the last, partly empty workgroup.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+
+    // add_one: one buffer, run synchronously.
+    buffer := gpu.buffer(BYTES)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(buffer.handle, BYTES, host)
+    kernel := gpu.compute_words(kernels::add_one(), 1)
+    run_error := kernel.run(buffer.handle, BYTES, GROUPS)
+    download_error := gpu.download(buffer.handle, BYTES, host)
+    mut add_bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(host, j * 4) != (2 * j + 1) as u32 {
+            add_bad += 1
+        }
+        j += 1
+    }
+    when !upload_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("add_one errors: [{}] [{}] [{}]", upload_error, run_error, download_error)
+        return 1
+    }
+
+    // scale_add: three buffers, one batch with dispatch_all.
+    a := gpu.buffer(BYTES)
+    b := gpu.buffer(BYTES)
+    out := gpu.buffer(BYTES)
+    mut p: u64 = 0
+    while p < COUNT {
+        memory::put32(host, p * 4, p as u32)
+        p += 1
+    }
+    upload_a := gpu.upload(a.handle, BYTES, host)
+    mut q: u64 = 0
+    while q < COUNT {
+        memory::put32(host, q * 4, (1000 + q) as u32)
+        q += 1
+    }
+    upload_b := gpu.upload(b.handle, BYTES, host)
+
+    scale := gpu.compute_words(kernels::scale_add(), 3)
+    plan := scale.plan()
+    mut handles: Vec<u64> = Vec()
+    handles.push(a.handle)
+    handles.push(b.handle)
+    handles.push(out.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+
+    mut batch := gpu.batch()
+    record_error := batch.dispatch_all(plan, handles, sizes, GROUPS)
+    submit_error := batch.submit()
+    wait_error := batch.wait()
+    download_out := gpu.download(out.handle, BYTES, host)
+
+    mut scale_bad: u64 = 0
+    mut k: u64 = 0
+    while k < COUNT {
+        when memory::get32(host, k * 4) != (3 * k + 1000 + k) as u32 {
+            scale_bad += 1
+        }
+        k += 1
+    }
+    memory::release(host)
+    when !upload_a.is_empty() || !upload_b.is_empty() || !record_error.is_empty() || !submit_error.is_empty() || !wait_error.is_empty() || !download_out.is_empty() {
+        print("scale_add errors: [{}] [{}] [{}] [{}] [{}] [{}]", upload_a, upload_b, record_error, submit_error, wait_error, download_out)
+        return 1
+    }
+
+    print("add_one mismatches={} scale_add mismatches={}", add_bad, scale_bad)
+    return (add_bad + scale_bad) as i32
+}

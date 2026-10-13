@@ -29,8 +29,7 @@ fun round(seed: u64) -> u64 {
     when !upload_error.is_empty() {
         return COUNT
     }
-    spirv := kernels::add_one()
-    pipeline := gpu.compute(spirv.code, spirv.size)
+    pipeline := gpu.compute_words(kernels::add_one(), 1)
     when !pipeline.ok() {
         return COUNT
     }

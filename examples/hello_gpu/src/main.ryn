@@ -37,8 +37,7 @@ fun main() -> i32 {
         return fail(upload_error)
     }
 
-    spirv := kernels::add_one()
-    pipeline := gpu.compute(spirv.code, spirv.size)
+    pipeline := gpu.compute_words(kernels::add_one(), 1)
     when !pipeline.ok() {
         return fail(pipeline.error.clone())
     }

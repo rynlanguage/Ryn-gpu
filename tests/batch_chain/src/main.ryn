@@ -25,8 +25,7 @@ fun main() -> i32 {
         return 1
     }
 
-    spirv := kernels::add_one()
-    kernel := gpu.compute(spirv.code, spirv.size)
+    kernel := gpu.compute_words(kernels::add_one(), 1)
     when !kernel.ok() {
         print("pipeline failed: {}", kernel.error.clone())
         return 1

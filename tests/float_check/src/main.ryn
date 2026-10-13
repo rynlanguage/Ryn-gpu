@@ -1,0 +1,67 @@
+// f32 kernel generated in Ryn (kernels::saxpy_f32): out[i] = 2.5 * x[i] + y[i]. The inputs are chosen so that every
+// result is exact in binary32 (x = i, y = 0.5, i < 1000), so the check compares for exact equality.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    x := gpu.buffer(BYTES)
+    y := gpu.buffer(BYTES)
+    out := gpu.buffer(BYTES)
+    host := memory::alloc(BYTES)
+
+    mut i: u64 = 0
+    while i < COUNT {
+        p := (host + i * 4) as *f32
+        *p = i as f32
+        i += 1
+    }
+    upload_x := gpu.upload(x.handle, BYTES, host)
+    mut j: u64 = 0
+    while j < COUNT {
+        p := (host + j * 4) as *f32
+        *p = 0.5
+        j += 1
+    }
+    upload_y := gpu.upload(y.handle, BYTES, host)
+
+    kernel := gpu.compute_words(kernels::saxpy_f32(), 3)
+    mut handles: Vec<u64> = Vec()
+    handles.push(x.handle)
+    handles.push(y.handle)
+    handles.push(out.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+    run_error := kernel.run_all(handles, sizes, GROUPS)
+    download_error := gpu.download(out.handle, BYTES, host)
+
+    mut bad: u64 = 0
+    mut k: u64 = 0
+    while k < COUNT {
+        expected := 2.5 * (k as f32) + 0.5
+        p := (host + k * 4) as *f32
+        when *p != expected {
+            bad += 1
+        }
+        k += 1
+    }
+    memory::release(host)
+    when !upload_x.is_empty() || !upload_y.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("saxpy errors: [{}] [{}] [{}] [{}]", upload_x, upload_y, run_error, download_error)
+        return 1
+    }
+    print("saxpy_f32 elements={} mismatches={}", COUNT, bad)
+    return bad as i32
+}

@@ -1,0 +1,68 @@
+// Workgroup barrier check (kernels::reverse_in_group): each invocation stores its value to workgroup memory and
+// reads its mirror lane's value, which another warp of the workgroup wrote. Without a barrier between the store
+// and the read, the reads race with the writes; with it, every element holds its mirror lane's value. The
+// check runs ROUNDS times, so a race that only sometimes shows up is still caught.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const GROUPS: u64 = 16
+const COUNT: u64 = 1024          // GROUPS * 64
+const BYTES: u64 = 4096
+const ROUNDS: u64 = 20
+// Elements the upper warp reads before it stores: 0 for the plain kernel, large enough to delay the upper warp.
+const SPIN: u32 = 4096
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    input := gpu.buffer(BYTES)
+    output := gpu.buffer(BYTES)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(input.handle, BYTES, host)
+    kernel := gpu.compute_words(kernels::reverse_in_group(SPIN), 2)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+
+    mut bad: u64 = 0
+    mut run_error := String("")
+    mut round: u64 = 0
+    while round < ROUNDS {
+        run_error = kernel.run_all(handles.clone(), sizes.clone(), GROUPS)
+        download_error := gpu.download(output.handle, BYTES, host)
+        when !download_error.is_empty() {
+            print("download error: {}", download_error)
+            return 1
+        }
+        mut j: u64 = 0
+        while j < COUNT {
+            lane := j % 64
+            base := j - lane
+            when memory::get32(host, j * 4) != (base + 63 - lane) as u32 {
+                bad += 1
+            }
+            j += 1
+        }
+        round += 1
+    }
+    memory::release(host)
+    when !upload_error.is_empty() || !run_error.is_empty() {
+        print("barrier_check errors: [{}] [{}]", upload_error, run_error)
+        return 1
+    }
+    print("barrier_check rounds={} mismatches={}", ROUNDS, bad)
+    return bad as i32
+}

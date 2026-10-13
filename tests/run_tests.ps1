@@ -44,7 +44,7 @@ if ($Validation) {
     $env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
     $env:DISABLE_LAYER_NV_OPTIMUS_1 = "1"
     try {
-        foreach ($dir in @("examples\hello_gpu", "tests\release_loop", "tests\pool_checks", "tests\batch_chain")) {
+        foreach ($dir in @("examples\hello_gpu", "tests\release_loop", "tests\pool_checks", "tests\batch_chain", "tests\codegen_check", "tests\reduce_check", "tests\barrier_check", "tests\float_check")) {
             $r = Invoke-Ryn (Join-Path $root $dir)
             Check "validation clean: $dir" ($r.Code -eq 0 -and $r.Out -notmatch "Validation (Error|Warning)") "exit=$($r.Code) out=$($r.Out)"
         }
@@ -53,6 +53,21 @@ if ($Validation) {
         $env:DISABLE_LAYER_NV_OPTIMUS_1 = $null
     }
 }
+# 2e. Kernels generated in Ryn (src/spirv.ryn, src/kernels.ryn): add_one synchronous, scale_add over three
+#     buffers in a batch. Both must give the exact expected values.
+$r = Invoke-Ryn (Join-Path $root "tests\codegen_check")
+Check "codegen_check: Ryn-generated kernels compute exact results" ($r.Code -eq 0 -and $r.Out -match "add_one mismatches=0 scale_add mismatches=0") "exit=$($r.Code) out=$($r.Out)"
+# 2f. Workgroup reduction generated in Ryn: shared memory, barrier, loop over the tree steps.
+$r = Invoke-Ryn (Join-Path $root "tests\reduce_check")
+Check "reduce_check: workgroup sums are exact" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
+
+# 2g. Barrier check: every element reads its mirror lane's value written by another warp. Runs with a delay
+#     for the upper warp, so a missing barrier fails reliably (verified: 1800-2300 mismatches without it).
+$r = Invoke-Ryn (Join-Path $root "tests\barrier_check")
+Check "barrier_check: barrier orders workgroup memory across warps" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
+# 2h. f32 kernel generated in Ryn (saxpy: 2.5 * x + y), exact equality on every element.
+$r = Invoke-Ryn (Join-Path $root "tests\float_check")
+Check "float_check: f32 kernel computes exact results" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
 # 3. Negative control: with a wrong expected formula every value must mismatch, so the check above
 #    cannot pass by accident (the kernel really runs and writes the data).
 $neg = Join-Path $env:TEMP "rgpu_negative_control"

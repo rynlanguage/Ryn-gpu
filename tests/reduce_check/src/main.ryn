@@ -1,0 +1,61 @@
+// Workgroup reduction generated in Ryn (kernels::reduce_sum64): shared memory, a barrier, and a loop that halves
+// the active lanes. Input: the values 0 .. n-1 (n = 1000, so the last workgroup is partly empty). Each of the
+// 16 workgroups must write the sum of its 64 values; the expected sums are computed here as closed-form ranges.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+// Sum of the integers from a to b inclusive.
+fun range_sum(a: u64, b: u64) -> u64 {
+    return (a + b) * (b - a + 1) / 2
+}
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    input := gpu.buffer(BYTES)
+    output := gpu.buffer(GROUPS * 4)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(input.handle, BYTES, host)
+
+    kernel := gpu.compute_words(kernels::reduce_sum64(), 2)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(GROUPS * 4)
+    run_error := kernel.run_all(handles, sizes, GROUPS)
+    download_error := gpu.download(output.handle, GROUPS * 4, host)
+
+    mut bad: u64 = 0
+    mut g: u64 = 0
+    while g < GROUPS {
+        first := g * 64
+        last := when first + 63 < COUNT { first + 63 } else { COUNT - 1 }
+        when memory::get32(host, g * 4) != range_sum(first, last) as u32 {
+            bad += 1
+        }
+        g += 1
+    }
+    memory::release(host)
+    when !upload_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("reduce errors: [{}] [{}] [{}]", upload_error, run_error, download_error)
+        return 1
+    }
+    print("reduce workgroups={} mismatches={}", GROUPS, bad)
+    return bad as i32
+}
