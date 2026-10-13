@@ -1,0 +1,54 @@
+// The full path on one device: detect the GPU, allocate a buffer, upload data, run the kernel, read the
+// result back and release everything. Prints the device name, the element count and the number of
+// wrong results (0 when the GPU computed every value).
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+
+fun fail(message: String) -> i32 {
+    echo "error: {message}"
+    return 2
+}
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        return fail(gpu.error.clone())
+    }
+    name := gpu.device_name()
+    print("device: {}", name)
+
+    buffer := gpu.buffer(COUNT * 4)
+    when !buffer.ok() {
+        return fail(buffer.error.clone())
+    }
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(buffer.data as u64, i * 4, i as u32)
+        i += 1
+    }
+
+    spirv := kernels::add_one()
+    pipeline := gpu.compute(spirv.code, spirv.size)
+    when !pipeline.ok() {
+        return fail(pipeline.error.clone())
+    }
+    failure := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
+    when !failure.is_empty() {
+        return fail(failure)
+    }
+
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(buffer.data as u64, j * 4) != (2 * j + 1) as u32 {
+            bad += 1
+        }
+        j += 1
+    }
+    print("elements={} mismatches={}", COUNT, bad)
+    return bad as i32
+}

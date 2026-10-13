@@ -1,0 +1,57 @@
+// Resource release check: opens the GPU, allocates, uploads, runs the kernel and releases everything,
+// many times in a row. If any Vulkan object or memory block were leaked, the loop would run out of
+// memory or the device would fail to create. Prints the number of rounds that verified correctly.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const ROUNDS: u64 = 40
+const COUNT: u64 = 4096
+
+fun round(seed: u64) -> u64 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        return COUNT
+    }
+    buffer := gpu.buffer(COUNT * 4)
+    when !buffer.ok() {
+        return COUNT
+    }
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(buffer.data as u64, i * 4, (i + seed) as u32)
+        i += 1
+    }
+    spirv := kernels::add_one()
+    pipeline := gpu.compute(spirv.code, spirv.size)
+    when !pipeline.ok() {
+        return COUNT
+    }
+    failure := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
+    when !failure.is_empty() {
+        return COUNT
+    }
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(buffer.data as u64, j * 4) != (2 * (j + seed) + 1) as u32 {
+            bad += 1
+        }
+        j += 1
+    }
+    return bad
+}
+
+fun main() -> i32 {
+    mut failed_rounds: u64 = 0
+    mut r: u64 = 0
+    while r < ROUNDS {
+        when round(r) != 0 {
+            failed_rounds += 1
+        }
+        r += 1
+    }
+    print("rounds={} failed_rounds={}", ROUNDS, failed_rounds)
+    return failed_rounds as i32
+}
