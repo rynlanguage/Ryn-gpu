@@ -1,6 +1,7 @@
-// Resource release check: opens the GPU, allocates, uploads, runs the kernel and releases everything,
-// many times in a row. If any Vulkan object or memory block were leaked, the loop would run out of
-// memory or the device would fail to create. Prints the number of rounds that verified correctly.
+// Resource release check: opens the GPU, allocates device-local buffers, uploads, runs the kernel and
+// downloads, releasing everything, many times in a row. A leaked Vulkan object or memory block would
+// show up as a failed round, or as "not released" when the device is released (see run_tests.ps1).
+// Prints the number of rounds that verified correctly.
 
 use rgpu::vk
 use rgpu::kernels
@@ -18,28 +19,40 @@ fun round(seed: u64) -> u64 {
     when !buffer.ok() {
         return COUNT
     }
+    host := memory::alloc(COUNT * 4)
     mut i: u64 = 0
     while i < COUNT {
-        memory::put32(buffer.data as u64, i * 4, (i + seed) as u32)
+        memory::put32(host, i * 4, (i + seed) as u32)
         i += 1
+    }
+    upload_error := gpu.upload(buffer.handle, COUNT * 4, host)
+    when !upload_error.is_empty() {
+        return COUNT
     }
     spirv := kernels::add_one()
     pipeline := gpu.compute(spirv.code, spirv.size)
     when !pipeline.ok() {
         return COUNT
     }
-    failure := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
-    when !failure.is_empty() {
+    run_error := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
+    when !run_error.is_empty() {
+        return COUNT
+    }
+    result := memory::alloc(COUNT * 4)
+    download_error := gpu.download(buffer.handle, COUNT * 4, result)
+    when !download_error.is_empty() {
         return COUNT
     }
     mut bad: u64 = 0
     mut j: u64 = 0
     while j < COUNT {
-        when memory::get32(buffer.data as u64, j * 4) != (2 * (j + seed) + 1) as u32 {
+        when memory::get32(result, j * 4) != (2 * (j + seed) + 1) as u32 {
             bad += 1
         }
         j += 1
     }
+    memory::release(host)
+    memory::release(result)
     return bad
 }
 

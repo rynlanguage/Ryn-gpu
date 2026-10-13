@@ -3,14 +3,20 @@
 // value keeps. Handles and pointers are u64 values; structures are built in memory with the layouts
 // of the Vulkan 1.1 specification (64-bit targets).
 //
-// Errors: the compiler does not allow values with destructors inside enum payloads, so `open`,
-// `buffer` and `compute` return the value itself. A failed step leaves `error` set to a message and
-// the value still owns whatever was created before the failure, so it is released when it goes out of
-// scope. Check `ok()` before use; `run` returns the error text (empty on success).
+// Memory: `Gpu` allocates one device-local block (POOL_BYTES). Device-local buffers are bound into that
+// block at aligned offsets (a linear pool: space is reused once every buffer in the block is released).
+// Buffers that do not fit get their own allocation. Host data reaches device buffers through
+// `upload` / `download`, which copy through a host-visible staging buffer and wait for the copy.
 //
-// Ownership: `Gpu` owns the instance, device and table; `Buffer` and `Compute` own their Vulkan
-// objects and point at the table of the `Gpu` that made them. Values must not outlive their `Gpu`.
-// Destructors run in reverse declaration order, so declare the `Gpu` first.
+// Errors: the compiler does not allow values with destructors inside enum payloads, so `open`, `make`,
+// `buffer` and `compute` return the value itself. A failed step leaves `error` set and the value still
+// owns whatever was created before the failure, so it is released when it goes out of scope. Check
+// `ok()` before use.
+//
+// Ownership: `Gpu` owns the instance, device, table and pool; `Buffer` and `Compute` own their Vulkan
+// objects and point at the state block of the `Gpu` that made them. Values must not outlive their `Gpu`.
+// Destructors run in reverse declaration order, so declare the `Gpu` first. When the `Gpu` is released
+// with objects still alive, it reports how many were not released.
 
 use std::arena
 use std::cstring
@@ -60,6 +66,7 @@ const S_DESTROY_FENCE: u64 = 38
 const S_WAIT_FENCES: u64 = 39
 const S_RESET_FENCES: u64 = 40
 const S_RESET_CMD: u64 = 41
+const S_CMD_COPY_BUFFER: u64 = 42
 
 // Signatures. Every argument is passed as a 64-bit integer or pointer, which is how the
 // System V and Win64 conventions pass 32-bit Vulkan arguments too.
@@ -73,30 +80,56 @@ type Fn8 = extern "C" fun(u64, u64, u64, u64, u64, u64, u64, u64) -> i32
 type GetProcAddr = extern "C" fun(*u8, *u8) -> *u8
 
 const NO_INDEX: u32 = 4294967295
+const ALL_TYPES: u64 = 4294967295
 const WAIT_FOREVER: u64 = 18446744073709551615
+const POOL_BYTES: u64 = 67108864
+
+// Memory property flags.
+const DEVICE_LOCAL: u32 = 1
+const HOST_VISIBLE: u32 = 2
+
+// Buffer usage flags: STORAGE_BUFFER | TRANSFER_SRC | TRANSFER_DST, and TRANSFER_SRC | TRANSFER_DST.
+const USAGE_STORAGE: u32 = 35
+const USAGE_TRANSFER: u32 = 3
+
+// Offsets of the words of the state block (calloc'd, shared by the Gpu and everything it creates).
+const STATE_BYTES: u64 = 64
+const ST_POOL_BLOCK: u64 = 0
+const ST_POOL_CAPACITY: u64 = 8
+const ST_POOL_USED: u64 = 16
+const ST_POOL_LIVE: u64 = 24
+const ST_POOL_TYPE: u64 = 32
+const ST_OUTSTANDING: u64 = 40
 
 #[drop(release_gpu)]
 pub struct Gpu {
     pub table: *u8,
     pub library: *u8,
+    pub state: *u8,
     pub instance: u64,
     pub physical: u64,
     pub device: u64,
     pub queue: u64,
     pub queue_family: u32,
+    pub cmd_pool: u64,
+    pub cmd: u64,
+    pub fence: u64,
     // VkPhysicalDeviceProperties (824 bytes) and VkPhysicalDeviceMemoryProperties (520 bytes).
     pub properties: *u8,
     pub memory: *u8,
     pub error: String,
 }
 
-// A host-visible, host-coherent storage buffer, mapped for the lifetime of the value.
+// A storage or staging buffer. Device-local buffers from the pool have `dedicated` false and share the
+// pool's memory; host-visible buffers have their own memory and are mapped at `data`.
 #[drop(release_buffer)]
 pub struct Buffer {
     pub table: *u8,
     pub device: u64,
+    pub state: *u8,
     pub handle: u64,
     pub memory: u64,
+    pub dedicated: bool,
     pub size: u64,
     pub data: *u8,
     pub error: String,
@@ -106,6 +139,7 @@ pub struct Buffer {
 #[drop(release_compute)]
 pub struct Compute {
     pub table: *u8,
+    pub state: *u8,
     pub device: u64,
     pub queue: u64,
     pub shader: u64,
@@ -190,6 +224,7 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     all = load_slot(table, S_CMD_BIND_PIPELINE, get, instance, "vkCmdBindPipeline") && all
     all = load_slot(table, S_CMD_BIND_DESC_SETS, get, instance, "vkCmdBindDescriptorSets") && all
     all = load_slot(table, S_CMD_DISPATCH, get, instance, "vkCmdDispatch") && all
+    all = load_slot(table, S_CMD_COPY_BUFFER, get, instance, "vkCmdCopyBuffer") && all
     all = load_slot(table, S_QUEUE_SUBMIT, get, instance, "vkQueueSubmit") && all
     all = load_slot(table, S_CREATE_FENCE, get, instance, "vkCreateFence") && all
     all = load_slot(table, S_DESTROY_FENCE, get, instance, "vkDestroyFence") && all
@@ -222,13 +257,13 @@ fun compute_family(table: u64, physical: u64) -> u32 {
     return found
 }
 
-// The index of a memory type allowed by `bits` that is host-visible and host-coherent, or NO_INDEX.
-fun host_visible_type(memory: u64, bits: u64) -> u32 {
-    count := memory::get32(memory, 0) as u64
+// The index of a memory type allowed by `bits` that has every property flag in `required`, or NO_INDEX.
+fun memory_type(memory_properties: u64, bits: u64, required: u32) -> u32 {
+    count := memory::get32(memory_properties, 0) as u64
     mut i: u64 = 0
     while i < count {
-        flags := memory::get32(memory, 4 + i * 8)
-        when ((bits >> (i as u32)) & 1) == 1 && (flags & 6) == 6 {
+        flags := memory::get32(memory_properties, 4 + i * 8)
+        when ((bits >> (i as u32)) & 1) == 1 && (flags & required) == required {
             return i as u32
         }
         i += 1
@@ -236,20 +271,40 @@ fun host_visible_type(memory: u64, bits: u64) -> u32 {
     return NO_INDEX
 }
 
+fun align_up(value: u64, alignment: u64) -> u64 {
+    when alignment <= 1 {
+        return value
+    }
+    return ((value + alignment - 1) / alignment) * alignment
+}
+
+fun add_to(state: u64, offset: u64, delta: u64) {
+    memory::put64(state, offset, memory::get64(state, offset) + delta)
+}
+
+fun sub_from(state: u64, offset: u64, delta: u64) {
+    memory::put64(state, offset, memory::get64(state, offset) - delta)
+}
+
 // Opens the Vulkan loader, creates an instance and a device with the first discrete (or otherwise
 // first) physical device that has a compute queue. Check `ok()` on the result.
 pub fun open() -> Gpu {
     library := load_library("vulkan-1.dll")
     table := memory::alloc(TABLE_SLOTS * 8)
-    // From here on `gpu` owns the library and the table, so every later return releases them.
+    state := memory::alloc(STATE_BYTES)
+    // From here on `gpu` owns the library, table and state block, so every later return releases them.
     mut gpu := Gpu {
         table: table as *u8,
         library: library,
+        state: state as *u8,
         instance: 0,
         physical: 0,
         device: 0,
         queue: 0,
         queue_family: 0,
+        cmd_pool: 0,
+        cmd: 0,
+        fence: 0,
         properties: null,
         memory: null,
         error: String(""),
@@ -258,7 +313,7 @@ pub fun open() -> Gpu {
         gpu.error = String("vulkan-1.dll is not available")
         return gpu
     }
-    when table == 0 {
+    when table == 0 || state == 0 {
         gpu.error = String("out of memory for the dispatch table")
         return gpu
     }
@@ -272,7 +327,6 @@ pub fun open() -> Gpu {
     mut arena := arena::Arena::with_capacity(4096)
     app := arena.alloc_bytes(56, 8) as u64
     memory::zero(app, 56)
-    memory::put32(app, 0, 0)
     memory::put32(app, 48, 4198400)  // apiVersion 1.1
 
     info := arena.alloc_bytes(64, 8) as u64
@@ -371,12 +425,89 @@ pub fun open() -> Gpu {
     get_queue := fn_at(gpu.table as u64, S_GET_QUEUE) as Fn4
     get_queue(gpu.device, chosen_family as u64, 0, queue_out)
     gpu.queue = memory::get64(queue_out, 0)
+
+    // Command pool (buffers may be reset), one command buffer and one fence for `copy`.
+    cmd_pool_info := arena.alloc_bytes(24, 8) as u64
+    memory::zero(cmd_pool_info, 24)
+    memory::put32(cmd_pool_info, 0, 39)
+    memory::put32(cmd_pool_info, 16, 2)  // RESET_COMMAND_BUFFER
+    memory::put32(cmd_pool_info, 20, chosen_family)
+    create_cmd_pool := fn_at(gpu.table as u64, S_CREATE_CMD_POOL) as Fn4
+    err = vk_error(create_cmd_pool(gpu.device, cmd_pool_info, 0, out), "vkCreateCommandPool")
+    when !err.is_empty() {
+        gpu.error = err
+        return gpu
+    }
+    gpu.cmd_pool = memory::get64(out, 0)
+
+    cmd_info := arena.alloc_bytes(32, 8) as u64
+    memory::zero(cmd_info, 32)
+    memory::put32(cmd_info, 0, 40)
+    memory::put64(cmd_info, 16, gpu.cmd_pool)
+    memory::put32(cmd_info, 28, 1)
+    allocate_cmd := fn_at(gpu.table as u64, S_ALLOCATE_CMD_BUFFERS) as Fn3
+    err = vk_error(allocate_cmd(gpu.device, cmd_info, out), "vkAllocateCommandBuffers")
+    when !err.is_empty() {
+        gpu.error = err
+        return gpu
+    }
+    gpu.cmd = memory::get64(out, 0)
+
+    fence_info := arena.alloc_bytes(24, 8) as u64
+    memory::zero(fence_info, 24)
+    memory::put32(fence_info, 0, 8)
+    create_fence := fn_at(gpu.table as u64, S_CREATE_FENCE) as Fn4
+    err = vk_error(create_fence(gpu.device, fence_info, 0, out), "vkCreateFence")
+    when !err.is_empty() {
+        gpu.error = err
+        return gpu
+    }
+    gpu.fence = memory::get64(out, 0)
+
+    // The device-local pool block. If it cannot be allocated the capacity stays 0 and every buffer
+    // gets its own allocation.
+    pool_type := memory_type(gpu.memory as u64, ALL_TYPES, DEVICE_LOCAL)
+    memory::put64(state, ST_POOL_TYPE, pool_type as u64)
+    when pool_type != NO_INDEX {
+        alloc_info := arena.alloc_bytes(32, 8) as u64
+        memory::zero(alloc_info, 32)
+        memory::put32(alloc_info, 0, 5)
+        memory::put64(alloc_info, 16, POOL_BYTES)
+        memory::put32(alloc_info, 24, pool_type)
+        allocate := fn_at(gpu.table as u64, S_ALLOCATE_MEMORY) as Fn4
+        pool_result := allocate(gpu.device, alloc_info, 0, out)
+        when pool_result == 0 {
+            memory::put64(state, ST_POOL_BLOCK, memory::get64(out, 0))
+            memory::put64(state, ST_POOL_CAPACITY, POOL_BYTES)
+        }
+    }
     return gpu
+}
+
+fun destroy_handle(table: u64, slot: u64, device: u64, handle: u64) {
+    destroy := fn_at(table, slot) as Fn3
+    destroy(device, handle, 0)
 }
 
 fun release_gpu(gpu: Gpu) {
     table := gpu.table as u64
+    state := gpu.state as u64
     when gpu.device != 0 {
+        leaked := memory::get64(state, ST_OUTSTANDING)
+        when leaked != 0 {
+            echo "rgpu: {leaked} GPU object(s) were not released before the device"
+        }
+        when gpu.fence != 0 {
+            destroy_handle(table, S_DESTROY_FENCE, gpu.device, gpu.fence)
+        }
+        when gpu.cmd_pool != 0 {
+            destroy_handle(table, S_DESTROY_CMD_POOL, gpu.device, gpu.cmd_pool)
+        }
+        block := memory::get64(state, ST_POOL_BLOCK)
+        when block != 0 {
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(gpu.device, block, 0)
+        }
         destroy_device := fn_at(table, S_DESTROY_DEVICE) as Fn2
         destroy_device(gpu.device, 0)
     }
@@ -390,7 +521,12 @@ fun release_gpu(gpu: Gpu) {
     when !pointer_is_null(gpu.memory) {
         memory::release(gpu.memory as u64)
     }
-    memory::release(table)
+    when table != 0 {
+        memory::release(table)
+    }
+    when state != 0 {
+        memory::release(state)
+    }
     when !pointer_is_null(gpu.library) {
         unload_library(gpu.library)
     }
@@ -399,6 +535,16 @@ fun release_gpu(gpu: Gpu) {
 extend Gpu {
     pub fun ok(self) -> bool {
         return self.error.is_empty() && self.device != 0
+    }
+
+    // Vulkan objects created by this gpu and not released yet (buffers and compute pipelines).
+    pub fun outstanding(self) -> u64 {
+        return memory::get64(self.state as u64, ST_OUTSTANDING)
+    }
+
+    // Bytes of the pool block handed out to buffers that are still alive, counted from its start.
+    pub fun pool_used(self) -> u64 {
+        return memory::get64(self.state as u64, ST_POOL_USED)
     }
 
     // The device name from its properties ("NVIDIA GeForce GTX 1650").
@@ -412,15 +558,25 @@ extend Gpu {
         return name
     }
 
-    // A host-visible storage buffer of `size` bytes, mapped at `data`.
+    // A device-local storage buffer of `size` bytes, usable by kernels and as a copy source or target.
     pub fun buffer(self, size: u64) -> Buffer {
+        return self.make(size, USAGE_STORAGE, DEVICE_LOCAL)
+    }
+
+    // A buffer of `size` bytes with the usage flags `usage`, in a memory type with the property flags
+    // `required`. Device-local buffers are placed in the pool block while it has room; the rest get
+    // their own allocation, mapped when the memory is host-visible.
+    pub fun make(self, size: u64, usage: u32, required: u32) -> Buffer {
         table := self.table as u64
         device := self.device
+        state := self.state as u64
         mut b := Buffer {
             table: self.table,
             device: device,
+            state: self.state,
             handle: 0,
             memory: 0,
+            dedicated: false,
             size: size,
             data: null,
             error: String(""),
@@ -429,12 +585,12 @@ extend Gpu {
             b.error = String("the gpu is not open")
             return b
         }
-        mut arena := arena::Arena::with_capacity(1024)
+        mut arena := arena::Arena::with_capacity(2048)
         info := arena.alloc_bytes(56, 8) as u64
         memory::zero(info, 56)
         memory::put32(info, 0, 12)
         memory::put64(info, 24, size)
-        memory::put32(info, 32, 35)  // STORAGE_BUFFER | TRANSFER_SRC | TRANSFER_DST
+        memory::put32(info, 32, usage)
         out := arena.alloc_bytes(8, 8) as u64
         create := fn_at(table, S_CREATE_BUFFER) as Fn4
         b.error = vk_error(create(device, info, 0, out), "vkCreateBuffer")
@@ -442,19 +598,40 @@ extend Gpu {
             return b
         }
         b.handle = memory::get64(out, 0)
+        add_to(state, ST_OUTSTANDING, 1)
 
         reqs := arena.alloc_bytes(24, 8) as u64
         get_reqs := fn_at(table, S_GET_BUFFER_REQS) as Fn3
         get_reqs(device, b.handle, reqs)
-        index := host_visible_type(self.memory as u64, memory::get32(reqs, 16) as u64)
+        needed := memory::get64(reqs, 0)
+        alignment := memory::get64(reqs, 8)
+        bits := memory::get32(reqs, 16) as u64
+        bind := fn_at(table, S_BIND_BUFFER_MEMORY) as Fn4
+
+        pool_type := memory::get64(state, ST_POOL_TYPE) as u32
+        pool_capacity := memory::get64(state, ST_POOL_CAPACITY)
+        offset := align_up(memory::get64(state, ST_POOL_USED), alignment)
+        in_pool := required == DEVICE_LOCAL && pool_capacity > 0 && ((bits >> pool_type) & 1) == 1 && offset + needed <= pool_capacity
+        when in_pool {
+            b.error = vk_error(bind(device, b.handle, memory::get64(state, ST_POOL_BLOCK), offset), "vkBindBufferMemory")
+            when !b.error.is_empty() {
+                return b
+            }
+            b.memory = memory::get64(state, ST_POOL_BLOCK)
+            memory::put64(state, ST_POOL_USED, offset + needed)
+            add_to(state, ST_POOL_LIVE, 1)
+            return b
+        }
+
+        index := memory_type(self.memory as u64, bits, required)
         when index == NO_INDEX {
-            b.error = String("no host-visible coherent memory type fits the buffer")
+            b.error = String("no memory type has the required properties for the buffer")
             return b
         }
         alloc_info := arena.alloc_bytes(32, 8) as u64
         memory::zero(alloc_info, 32)
         memory::put32(alloc_info, 0, 5)
-        memory::put64(alloc_info, 16, memory::get64(reqs, 0))
+        memory::put64(alloc_info, 16, needed)
         memory::put32(alloc_info, 24, index)
         memory_out := arena.alloc_bytes(8, 8) as u64
         allocate := fn_at(table, S_ALLOCATE_MEMORY) as Fn4
@@ -463,20 +640,100 @@ extend Gpu {
             return b
         }
         b.memory = memory::get64(memory_out, 0)
-
-        bind := fn_at(table, S_BIND_BUFFER_MEMORY) as Fn4
+        b.dedicated = true
         b.error = vk_error(bind(device, b.handle, b.memory, 0), "vkBindBufferMemory")
         when !b.error.is_empty() {
             return b
         }
-        data_out := arena.alloc_bytes(8, 8) as u64
-        map := fn_at(table, S_MAP_MEMORY) as Fn6
-        b.error = vk_error(map(device, b.memory, 0, size, 0, data_out), "vkMapMemory")
-        when !b.error.is_empty() {
-            return b
+        when (required & HOST_VISIBLE) != 0 {
+            data_out := arena.alloc_bytes(8, 8) as u64
+            map := fn_at(table, S_MAP_MEMORY) as Fn6
+            b.error = vk_error(map(device, b.memory, 0, size, 0, data_out), "vkMapMemory")
+            when !b.error.is_empty() {
+                return b
+            }
+            b.data = memory::get64(data_out, 0) as *u8
         }
-        b.data = memory::get64(data_out, 0) as *u8
         return b
+    }
+
+    // Copies `size` bytes from host memory at `data` into the buffer `target`, through a staging buffer.
+    pub fun upload(self, target: u64, size: u64, data: u64) -> String {
+        staging := self.make(size, USAGE_TRANSFER, HOST_VISIBLE)
+        when !staging.ok() {
+            return staging.error.clone()
+        }
+        memory::copy_bytes(staging.data as u64, data, size)
+        return self.copy(staging.handle, target, size)
+    }
+
+    // Copies `size` bytes from the buffer `source` into host memory at `data`, through a staging buffer.
+    pub fun download(self, source: u64, size: u64, data: u64) -> String {
+        staging := self.make(size, USAGE_TRANSFER, HOST_VISIBLE)
+        when !staging.ok() {
+            return staging.error.clone()
+        }
+        failure := self.copy(source, staging.handle, size)
+        when !failure.is_empty() {
+            return failure
+        }
+        memory::copy_bytes(data, staging.data as u64, size)
+        return String("")
+    }
+
+    // Copies `size` bytes between two buffer handles on the queue and waits until the copy has finished.
+    // Returns "" on success, else the error.
+    pub fun copy(self, source: u64, target: u64, size: u64) -> String {
+        table := self.table as u64
+        device := self.device
+        when !self.ok() {
+            return String("the gpu is not open")
+        }
+        mut arena := arena::Arena::with_capacity(512)
+        reset_cmd := fn_at(table, S_RESET_CMD) as Fn2
+        reset_cmd(self.cmd, 0)
+
+        begin := arena.alloc_bytes(32, 8) as u64
+        memory::zero(begin, 32)
+        memory::put32(begin, 0, 42)
+        memory::put32(begin, 16, 1)  // ONE_TIME_SUBMIT
+        begin_cmd := fn_at(table, S_BEGIN_CMD) as Fn2
+        mut err: String = vk_error(begin_cmd(self.cmd, begin), "vkBeginCommandBuffer")
+        when !err.is_empty() {
+            return err
+        }
+        region := arena.alloc_bytes(24, 8) as u64
+        memory::zero(region, 24)
+        memory::put64(region, 16, size)
+        cmd_copy := fn_at(table, S_CMD_COPY_BUFFER) as Fn5
+        cmd_copy(self.cmd, source, target, 1, region)
+        end_cmd := fn_at(table, S_END_CMD) as Fn1
+        err = vk_error(end_cmd(self.cmd), "vkEndCommandBuffer")
+        when !err.is_empty() {
+            return err
+        }
+
+        fence := arena.alloc_bytes(8, 8) as u64
+        memory::put64(fence, 0, self.fence)
+        reset_fences := fn_at(table, S_RESET_FENCES) as Fn3
+        err = vk_error(reset_fences(device, 1, fence), "vkResetFences")
+        when !err.is_empty() {
+            return err
+        }
+        command := arena.alloc_bytes(8, 8) as u64
+        memory::put64(command, 0, self.cmd)
+        submit := arena.alloc_bytes(72, 8) as u64
+        memory::zero(submit, 72)
+        memory::put32(submit, 0, 4)
+        memory::put32(submit, 40, 1)
+        memory::put64(submit, 48, command)
+        queue_submit := fn_at(table, S_QUEUE_SUBMIT) as Fn4
+        err = vk_error(queue_submit(self.queue, 1, submit, self.fence), "vkQueueSubmit")
+        when !err.is_empty() {
+            return err
+        }
+        wait := fn_at(table, S_WAIT_FENCES) as Fn5
+        return vk_error(wait(device, 1, fence, 1, WAIT_FOREVER), "vkWaitForFences")
     }
 
     // A compute pipeline for SPIR-V module `code` (`size` bytes), entry point "main", one storage buffer
@@ -486,6 +743,7 @@ extend Gpu {
         device := self.device
         mut c := Compute {
             table: self.table,
+            state: self.state,
             device: device,
             queue: self.queue,
             shader: 0,
@@ -517,6 +775,7 @@ extend Gpu {
             return c
         }
         c.shader = memory::get64(out, 0)
+        add_to(self.state as u64, ST_OUTSTANDING, 1)
 
         binding := arena.alloc_bytes(24, 8) as u64
         memory::zero(binding, 24)
@@ -632,23 +891,28 @@ extend Gpu {
     }
 }
 
-fun destroy_handle(table: u64, slot: u64, device: u64, handle: u64) {
-    destroy := fn_at(table, slot) as Fn3
-    destroy(device, handle, 0)
-}
-
 fun release_buffer(b: Buffer) {
     table := b.table as u64
+    device := b.device
     when !pointer_is_null(b.data) {
         unmap := fn_at(table, S_UNMAP_MEMORY) as Fn2
-        unmap(b.device, b.memory)
-    }
-    when b.memory != 0 {
-        free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
-        free_memory(b.device, b.memory, 0)
+        unmap(device, b.memory)
     }
     when b.handle != 0 {
-        destroy_handle(table, S_DESTROY_BUFFER, b.device, b.handle)
+        destroy_handle(table, S_DESTROY_BUFFER, device, b.handle)
+        sub_from(b.state as u64, ST_OUTSTANDING, 1)
+    }
+    when b.memory != 0 {
+        when b.dedicated {
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, b.memory, 0)
+        } else {
+            state := b.state as u64
+            sub_from(state, ST_POOL_LIVE, 1)
+            when memory::get64(state, ST_POOL_LIVE) == 0 {
+                memory::put64(state, ST_POOL_USED, 0)
+            }
+        }
     }
 }
 
@@ -674,12 +938,18 @@ fun release_compute(c: Compute) {
     }
     when c.shader != 0 {
         destroy_handle(table, S_DESTROY_SHADER, c.device, c.shader)
+        sub_from(c.state as u64, ST_OUTSTANDING, 1)
     }
 }
 
 extend Buffer {
     pub fun ok(self) -> bool {
-        return self.error.is_empty() && self.handle != 0 && !pointer_is_null(self.data)
+        return self.error.is_empty() && self.handle != 0
+    }
+
+    // True when the buffer lives in the pool block rather than in its own allocation.
+    pub fun pooled(self) -> bool {
+        return self.handle != 0 && !self.dedicated
     }
 }
 

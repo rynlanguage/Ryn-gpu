@@ -49,3 +49,8 @@ pub fun get64(base: u64, offset: u64) -> u64 {
     p := (base + offset) as *u64
     return *p
 }
+
+// Copies count bytes from source to destination (the ranges must not overlap).
+pub fun copy_bytes(destination: u64, source: u64, count: u64) {
+    mem::copy(destination as *u8, source as *u8, count)
+}

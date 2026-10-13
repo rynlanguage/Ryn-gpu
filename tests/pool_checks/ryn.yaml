@@ -1,0 +1,6 @@
+name: pool-checks
+version: 0.1.0
+owner: ryn-gpu
+dependencies:
+  rgpu:
+    path: ../..

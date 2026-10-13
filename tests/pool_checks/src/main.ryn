@@ -1,0 +1,94 @@
+// Checks the device-local pool and the object counter: small buffers come from the pool block, buffers
+// larger than the block get their own allocation, pool space is reclaimed when its buffers are released,
+// and every object is counted until it is released. Prints one line per check and the number of failures.
+
+use rgpu::vk
+use rgpu::memory
+
+const LARGE: u64 = 134217728  // 128 MiB, larger than the 64 MiB pool block
+
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    mut failures: u64 = 0
+
+    small := gpu.buffer(1048576)
+    when small.ok() && small.pooled() {
+        print("pooled small buffer: ok")
+    } else {
+        print("pooled small buffer: FAIL")
+        failures += 1
+    }
+
+    large := gpu.buffer(LARGE)
+    when large.ok() && !large.pooled() {
+        print("oversized buffer gets its own memory: ok")
+    } else {
+        print("oversized buffer gets its own memory: FAIL")
+        failures += 1
+    }
+
+    when gpu.outstanding() == 2 {
+        print("two live buffers counted: ok")
+    } else {
+        print("two live buffers counted: FAIL outstanding={}", gpu.outstanding())
+        failures += 1
+    }
+
+    // A pool block is reclaimed only when all of its buffers are released (a linear pool). On a fresh
+    // device: the buffer takes space while alive, and the space comes back when it is released.
+    fresh := vk::open()
+    when !fresh.ok() {
+        print("second open failed: {}", fresh.error.clone())
+        return 1
+    }
+    when true {
+        scratch := fresh.buffer(1048576)
+        when scratch.ok() && fresh.pool_used() == 1048576 {
+            print("pool space taken while alive: ok")
+        } else {
+            print("pool space taken while alive: FAIL used={}", fresh.pool_used())
+            failures += 1
+        }
+    }
+    when fresh.pool_used() == 0 && fresh.outstanding() == 0 {
+        print("pool space reclaimed after release: ok")
+    } else {
+        print("pool space reclaimed after release: FAIL used={} outstanding={}", fresh.pool_used(), fresh.outstanding())
+        failures += 1
+    }
+
+    // Upload and download a pattern through the staging path and compare every byte.
+    host := memory::alloc(1048576)
+    back := memory::alloc(1048576)
+    mut i: u64 = 0
+    while i < 1048576 {
+        memory::put8(host, i, (i % 251) as u8)
+        i += 1
+    }
+    up := gpu.upload(small.handle, 1048576, host)
+    down := gpu.download(small.handle, 1048576, back)
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < 1048576 {
+        when memory::get8(back, j) != (j % 251) as u8 {
+            bad += 1
+        }
+        j += 1
+    }
+    when up.is_empty() && down.is_empty() && bad == 0 {
+        print("upload/download round trip, 1 MiB: ok")
+    } else {
+        print("upload/download round trip, 1 MiB: FAIL up='{}' down='{}' bad={}", up, down, bad)
+        failures += 1
+    }
+    memory::release(host)
+    memory::release(back)
+
+    print("failures={}", failures)
+    return failures as i32
+}

@@ -20,10 +20,16 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
 # 1. The end-to-end example: every value must be computed correctly.
 $r = Invoke-Ryn (Join-Path $root "examples\hello_gpu")
 Check "hello_gpu computes all values" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
+Check "hello_gpu releases every object" ($r.Out -notmatch "not released") "out=$($r.Out)"
 
 # 2. Resource release: repeated open / allocate / run / release must keep working.
 $r = Invoke-Ryn (Join-Path $root "tests\release_loop")
 Check "release_loop 40 rounds" ($r.Code -eq 0 -and $r.Out -match "failed_rounds=0") "exit=$($r.Code) out=$($r.Out)"
+Check "release_loop releases every object" ($r.Out -notmatch "not released") "out=$($r.Out)"
+
+# 2b. Pool and object counter checks (see tests/pool_checks/src/main.ryn).
+$r = Invoke-Ryn (Join-Path $root "tests\pool_checks")
+Check "pool_checks all pass" ($r.Code -eq 0 -and $r.Out -match "failures=0") "exit=$($r.Code) out=$($r.Out)"
 
 # 3. Negative control: with a wrong expected formula every value must mismatch, so the check above
 #    cannot pass by accident (the kernel really runs and writes the data).

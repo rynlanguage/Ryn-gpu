@@ -1,6 +1,6 @@
-// The full path on one device: detect the GPU, allocate a buffer, upload data, run the kernel, read the
-// result back and release everything. Prints the device name, the element count and the number of
-// wrong results (0 when the GPU computed every value).
+// The full path on one device: detect the GPU, allocate a device-local buffer, upload data, run the
+// kernel, download the result and release everything. Prints the device name, the element count and the
+// number of wrong results (0 when the GPU computed every value).
 
 use rgpu::vk
 use rgpu::kernels
@@ -25,10 +25,16 @@ fun main() -> i32 {
     when !buffer.ok() {
         return fail(buffer.error.clone())
     }
+
+    host := memory::alloc(COUNT * 4)
     mut i: u64 = 0
     while i < COUNT {
-        memory::put32(buffer.data as u64, i * 4, i as u32)
+        memory::put32(host, i * 4, i as u32)
         i += 1
+    }
+    upload_error := gpu.upload(buffer.handle, COUNT * 4, host)
+    when !upload_error.is_empty() {
+        return fail(upload_error)
     }
 
     spirv := kernels::add_one()
@@ -36,19 +42,27 @@ fun main() -> i32 {
     when !pipeline.ok() {
         return fail(pipeline.error.clone())
     }
-    failure := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
-    when !failure.is_empty() {
-        return fail(failure)
+    run_error := pipeline.run(buffer.handle, COUNT * 4, (COUNT + 63) / 64)
+    when !run_error.is_empty() {
+        return fail(run_error)
+    }
+
+    result := memory::alloc(COUNT * 4)
+    download_error := gpu.download(buffer.handle, COUNT * 4, result)
+    when !download_error.is_empty() {
+        return fail(download_error)
     }
 
     mut bad: u64 = 0
     mut j: u64 = 0
     while j < COUNT {
-        when memory::get32(buffer.data as u64, j * 4) != (2 * j + 1) as u32 {
+        when memory::get32(result, j * 4) != (2 * j + 1) as u32 {
             bad += 1
         }
         j += 1
     }
+    memory::release(host)
+    memory::release(result)
     print("elements={} mismatches={}", COUNT, bad)
     return bad as i32
 }
