@@ -1,0 +1,95 @@
+// One batch, submitted once: copy the input into a device buffer, run the kernel three times over it,
+// copy the result out. Every element must come back as 8 * x + 7 (three applications of x -> 2x + 1).
+// The copies and dispatches depend on each other, so the result is only right when the barriers between
+// them work. The host waits only once, after submit, and checks the batch with poll afterwards.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    source := gpu.buffer(BYTES)
+    work := gpu.buffer(BYTES)
+    target := gpu.buffer(BYTES)
+    when !source.ok() || !work.ok() || !target.ok() {
+        print("buffer failed")
+        return 1
+    }
+
+    spirv := kernels::add_one()
+    kernel := gpu.compute(spirv.code, spirv.size)
+    when !kernel.ok() {
+        print("pipeline failed: {}", kernel.error.clone())
+        return 1
+    }
+
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(source.handle, BYTES, host)
+    when !upload_error.is_empty() {
+        print("upload failed: {}", upload_error)
+        return 1
+    }
+
+    // The batch is declared after the kernel and the buffers, so it is released first.
+    mut batch := gpu.batch()
+    when !batch.ok() {
+        print("batch failed: {}", batch.error.clone())
+        return 1
+    }
+    plan := kernel.plan()
+    mut record_error := batch.copy(source.handle, work.handle, BYTES)
+    record_error = batch.dispatch(plan, work.handle, BYTES, GROUPS)
+    record_error = batch.dispatch(plan, work.handle, BYTES, GROUPS)
+    record_error = batch.dispatch(plan, work.handle, BYTES, GROUPS)
+    record_error = batch.copy(work.handle, target.handle, BYTES)
+    when !record_error.is_empty() {
+        print("recording failed: {}", record_error)
+        return 1
+    }
+    submit_error := batch.submit()
+    when !submit_error.is_empty() {
+        print("submit failed: {}", submit_error)
+        return 1
+    }
+
+    wait_error := batch.wait()
+    when !wait_error.is_empty() {
+        print("wait failed: {}", wait_error)
+        return 1
+    }
+    when !batch.poll() {
+        print("batch not finished after wait")
+        return 1
+    }
+
+    download_error := gpu.download(target.handle, BYTES, host)
+    when !download_error.is_empty() {
+        print("download failed: {}", download_error)
+        return 1
+    }
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(host, j * 4) != (8 * j + 7) as u32 {
+            bad += 1
+        }
+        j += 1
+    }
+    memory::release(host)
+    print("batch chain elements={} mismatches={}", COUNT, bad)
+    return bad as i32
+}

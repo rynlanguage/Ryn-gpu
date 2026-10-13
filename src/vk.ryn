@@ -67,6 +67,7 @@ const S_WAIT_FENCES: u64 = 39
 const S_RESET_FENCES: u64 = 40
 const S_RESET_CMD: u64 = 41
 const S_CMD_COPY_BUFFER: u64 = 42
+const S_CMD_PIPELINE_BARRIER: u64 = 43
 
 // Signatures. Every argument is passed as a 64-bit integer or pointer, which is how the
 // System V and Win64 conventions pass 32-bit Vulkan arguments too.
@@ -77,6 +78,7 @@ type Fn4 = extern "C" fun(u64, u64, u64, u64) -> i32
 type Fn5 = extern "C" fun(u64, u64, u64, u64, u64) -> i32
 type Fn6 = extern "C" fun(u64, u64, u64, u64, u64, u64) -> i32
 type Fn8 = extern "C" fun(u64, u64, u64, u64, u64, u64, u64, u64) -> i32
+type Fn10 = extern "C" fun(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> i32
 type GetProcAddr = extern "C" fun(*u8, *u8) -> *u8
 
 const NO_INDEX: u32 = 4294967295
@@ -100,6 +102,18 @@ const ST_POOL_USED: u64 = 16
 const ST_POOL_LIVE: u64 = 24
 const ST_POOL_TYPE: u64 = 32
 const ST_OUTSTANDING: u64 = 40
+
+// Descriptor sets a batch can hold (one per dispatch recorded into it).
+const BATCH_SETS: u32 = 256
+
+// Pipeline stage and access flags used by the barriers of a batch.
+const STAGE_TRANSFER: u32 = 4096
+const STAGE_COMPUTE_AND_TRANSFER: u32 = 6144
+const STAGE_COMPUTE: u32 = 2048
+const ACCESS_SHADER_READ: u32 = 32
+const ACCESS_SHADER_WRITE: u32 = 64
+const ACCESS_TRANSFER_READ: u32 = 2048
+const ACCESS_TRANSFER_WRITE: u32 = 4096
 
 #[drop(release_gpu)]
 pub struct Gpu {
@@ -151,6 +165,32 @@ pub struct Compute {
     pub command_pool: u64,
     pub command: u64,
     pub fence: u64,
+    pub error: String,
+}
+
+// The handles of a compute pipeline that a batch needs. Plain values, so a Plan is copied, not moved.
+pub struct Plan {
+    pub pipeline: u64,
+    pub layout: u64,
+    pub set_layout: u64,
+}
+
+// A command buffer that records several dispatches and copies, with barriers between them, and is
+// submitted once. `submit` returns at once; `wait` (or `poll`) tells when the GPU has finished. A batch
+// is used once: after `wait` it can only be read and released. Its kernels and buffers must stay alive
+// until `wait` has returned, and releasing the batch waits for the GPU if it was submitted.
+#[drop(release_batch)]
+pub struct Batch {
+    pub table: *u8,
+    pub device: u64,
+    pub queue: u64,
+    pub state: *u8,
+    pub command_pool: u64,
+    pub command: u64,
+    pub descriptor_pool: u64,
+    pub fence: u64,
+    pub next_set: u32,
+    pub submitted: bool,
     pub error: String,
 }
 
@@ -225,6 +265,7 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     all = load_slot(table, S_CMD_BIND_DESC_SETS, get, instance, "vkCmdBindDescriptorSets") && all
     all = load_slot(table, S_CMD_DISPATCH, get, instance, "vkCmdDispatch") && all
     all = load_slot(table, S_CMD_COPY_BUFFER, get, instance, "vkCmdCopyBuffer") && all
+    all = load_slot(table, S_CMD_PIPELINE_BARRIER, get, instance, "vkCmdPipelineBarrier") && all
     all = load_slot(table, S_QUEUE_SUBMIT, get, instance, "vkQueueSubmit") && all
     all = load_slot(table, S_CREATE_FENCE, get, instance, "vkCreateFence") && all
     all = load_slot(table, S_DESTROY_FENCE, get, instance, "vkDestroyFence") && all
@@ -325,9 +366,10 @@ pub fun open() -> Gpu {
     get := get_raw as GetProcAddr
 
     mut arena := arena::Arena::with_capacity(4096)
-    app := arena.alloc_bytes(56, 8) as u64
-    memory::zero(app, 56)
-    memory::put32(app, 48, 4198400)  // apiVersion 1.1
+    // VkApplicationInfo is 48 bytes; apiVersion is the u32 at offset 44 (engineVersion is at 40).
+    app := arena.alloc_bytes(48, 8) as u64
+    memory::zero(app, 48)
+    memory::put32(app, 44, 4198400)  // apiVersion 1.1
 
     info := arena.alloc_bytes(64, 8) as u64
     memory::zero(info, 64)
@@ -657,6 +699,92 @@ extend Gpu {
         return b
     }
 
+    // An empty batch: a command buffer, a descriptor pool for its dispatches and a fence. Record into it
+    // with `dispatch` and `copy`, then `submit`, then `wait`.
+    pub fun batch(self) -> Batch {
+        table := self.table as u64
+        device := self.device
+        mut b := Batch {
+            table: self.table,
+            device: device,
+            queue: self.queue,
+            state: self.state,
+            command_pool: 0,
+            command: 0,
+            descriptor_pool: 0,
+            fence: 0,
+            next_set: 0,
+            submitted: false,
+            error: String(""),
+        }
+        when !self.ok() {
+            b.error = String("the gpu is not open")
+            return b
+        }
+        mut arena := arena::Arena::with_capacity(1024)
+        out := arena.alloc_bytes(8, 8) as u64
+
+        pool_info := arena.alloc_bytes(24, 8) as u64
+        memory::zero(pool_info, 24)
+        memory::put32(pool_info, 0, 39)
+        memory::put32(pool_info, 20, self.queue_family)
+        create_cmd_pool := fn_at(table, S_CREATE_CMD_POOL) as Fn4
+        b.error = vk_error(create_cmd_pool(device, pool_info, 0, out), "vkCreateCommandPool")
+        when !b.error.is_empty() {
+            return b
+        }
+        b.command_pool = memory::get64(out, 0)
+
+        cmd_info := arena.alloc_bytes(32, 8) as u64
+        memory::zero(cmd_info, 32)
+        memory::put32(cmd_info, 0, 40)
+        memory::put64(cmd_info, 16, b.command_pool)
+        memory::put32(cmd_info, 28, 1)
+        allocate_cmd := fn_at(table, S_ALLOCATE_CMD_BUFFERS) as Fn3
+        b.error = vk_error(allocate_cmd(device, cmd_info, out), "vkAllocateCommandBuffers")
+        when !b.error.is_empty() {
+            return b
+        }
+        b.command = memory::get64(out, 0)
+        add_to(self.state as u64, ST_OUTSTANDING, 1)
+
+        begin := arena.alloc_bytes(32, 8) as u64
+        memory::zero(begin, 32)
+        memory::put32(begin, 0, 42)
+        begin_cmd := fn_at(table, S_BEGIN_CMD) as Fn2
+        b.error = vk_error(begin_cmd(b.command, begin), "vkBeginCommandBuffer")
+        when !b.error.is_empty() {
+            return b
+        }
+
+        size_info := arena.alloc_bytes(8, 8) as u64
+        memory::put32(size_info, 0, 7)
+        memory::put32(size_info, 4, BATCH_SETS)
+        desc_pool_info := arena.alloc_bytes(40, 8) as u64
+        memory::zero(desc_pool_info, 40)
+        memory::put32(desc_pool_info, 0, 33)
+        memory::put32(desc_pool_info, 20, BATCH_SETS)
+        memory::put32(desc_pool_info, 24, 1)
+        memory::put64(desc_pool_info, 32, size_info)
+        create_pool := fn_at(table, S_CREATE_DESC_POOL) as Fn4
+        b.error = vk_error(create_pool(device, desc_pool_info, 0, out), "vkCreateDescriptorPool")
+        when !b.error.is_empty() {
+            return b
+        }
+        b.descriptor_pool = memory::get64(out, 0)
+
+        fence_info := arena.alloc_bytes(24, 8) as u64
+        memory::zero(fence_info, 24)
+        memory::put32(fence_info, 0, 8)
+        create_fence := fn_at(table, S_CREATE_FENCE) as Fn4
+        b.error = vk_error(create_fence(device, fence_info, 0, out), "vkCreateFence")
+        when !b.error.is_empty() {
+            return b
+        }
+        b.fence = memory::get64(out, 0)
+        return b
+    }
+
     // Copies `size` bytes from host memory at `data` into the buffer `target`, through a staging buffer.
     pub fun upload(self, target: u64, size: u64, data: u64) -> String {
         staging := self.make(size, USAGE_TRANSFER, HOST_VISIBLE)
@@ -891,6 +1019,68 @@ extend Gpu {
     }
 }
 
+// Points the storage binding 0 of descriptor set `set` at `size` bytes of the buffer `handle`.
+fun write_set(table: u64, device: u64, set: u64, handle: u64, size: u64) {
+    mut arena := arena::Arena::with_capacity(256)
+    buffer_info := arena.alloc_bytes(24, 8) as u64
+    memory::zero(buffer_info, 24)
+    memory::put64(buffer_info, 0, handle)
+    memory::put64(buffer_info, 16, size)
+    write := arena.alloc_bytes(64, 8) as u64
+    memory::zero(write, 64)
+    memory::put32(write, 0, 35)
+    memory::put64(write, 16, set)
+    memory::put32(write, 32, 1)
+    memory::put32(write, 36, 7)
+    memory::put64(write, 48, buffer_info)
+    update := fn_at(table, S_UPDATE_DESC_SETS) as Fn5
+    update(device, 1, write, 0, 0)
+}
+
+// Records a memory barrier: work in `src_stage` that used `src_access` completes before work in
+// `dst_stage` that uses `dst_access` starts. Covers every buffer, so it needs no buffer handles.
+fun record_barrier(table: u64, command: u64, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) {
+    barrier := memory::alloc(24)
+    memory::put32(barrier, 0, 46)  // VK_STRUCTURE_TYPE_MEMORY_BARRIER
+    memory::put32(barrier, 16, src_access)
+    memory::put32(barrier, 20, dst_access)
+    cmd_barrier := fn_at(table, S_CMD_PIPELINE_BARRIER) as Fn10
+    cmd_barrier(command, src_stage as u64, dst_stage as u64, 0, 1, barrier, 0, 0, 0, 0)
+    memory::release(barrier)
+}
+
+// Waits until `fence` is signaled, or returns at once when `timeout` is 0. The result is the VkResult:
+// 0 when signaled, 2 (VK_TIMEOUT) when not.
+fun wait_fence(table: u64, device: u64, fence: u64, timeout: u64) -> i32 {
+    fence_ptr := memory::alloc(8)
+    memory::put64(fence_ptr, 0, fence)
+    wait := fn_at(table, S_WAIT_FENCES) as Fn5
+    result := wait(device, 1, fence_ptr, 1, timeout)
+    memory::release(fence_ptr)
+    return result
+}
+
+fun release_batch(b: Batch) {
+    table := b.table as u64
+    device := b.device
+    when b.submitted && b.fence != 0 {
+        // The GPU may still read the resources the batch names; wait before anything is destroyed.
+        wait_fence(table, device, b.fence, WAIT_FOREVER)
+    }
+    when b.fence != 0 {
+        destroy_handle(table, S_DESTROY_FENCE, device, b.fence)
+    }
+    when b.descriptor_pool != 0 {
+        destroy_handle(table, S_DESTROY_DESC_POOL, device, b.descriptor_pool)
+    }
+    when b.command_pool != 0 {
+        destroy_handle(table, S_DESTROY_CMD_POOL, device, b.command_pool)
+    }
+    when b.command != 0 {
+        sub_from(b.state as u64, ST_OUTSTANDING, 1)
+    }
+}
+
 fun release_buffer(b: Buffer) {
     table := b.table as u64
     device := b.device
@@ -956,6 +1146,11 @@ extend Buffer {
 extend Compute {
     pub fun ok(self) -> bool {
         return self.error.is_empty() && self.fence != 0
+    }
+
+    // The handles a batch needs to record this kernel.
+    pub fun plan(self) -> Plan {
+        return Plan { pipeline: self.pipeline, layout: self.pipeline_layout, set_layout: self.set_layout }
     }
 
     // Binds the storage buffer `handle` (`size` bytes) to the kernel, runs `groups` workgroups of 64
@@ -1026,5 +1221,141 @@ extend Compute {
         }
         wait := fn_at(table, S_WAIT_FENCES) as Fn5
         return vk_error(wait(device, 1, fence, 1, WAIT_FOREVER), "vkWaitForFences")
+    }
+}
+
+extend Batch {
+    pub fun ok(self) -> bool {
+        return self.error.is_empty() && self.command != 0
+    }
+
+    // True once the batch was submitted and the GPU has finished it. Never blocks.
+    pub fun poll(self) -> bool {
+        when !self.submitted {
+            return false
+        }
+        return wait_fence(self.table as u64, self.device, self.fence, 0) == 0
+    }
+
+    // Records a dispatch of `plan` over the storage buffer `handle` (`size` bytes), `groups` workgroups
+    // of 64 invocations. A barrier after it orders its writes before later dispatches and copies.
+    pub fun dispatch(mut self, plan: Plan, handle: u64, size: u64, groups: u64) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        when self.submitted {
+            return String("the batch was already submitted")
+        }
+        when self.next_set >= BATCH_SETS {
+            self.error = String("the batch has no descriptor sets left")
+            return self.error.clone()
+        }
+        table := self.table as u64
+        device := self.device
+        mut arena := arena::Arena::with_capacity(256)
+
+        set_layouts := arena.alloc_bytes(8, 8) as u64
+        memory::put64(set_layouts, 0, plan.set_layout)
+        alloc_info := arena.alloc_bytes(40, 8) as u64
+        memory::zero(alloc_info, 40)
+        memory::put32(alloc_info, 0, 34)
+        memory::put64(alloc_info, 16, self.descriptor_pool)
+        memory::put32(alloc_info, 24, 1)
+        memory::put64(alloc_info, 32, set_layouts)
+        out := arena.alloc_bytes(8, 8) as u64
+        allocate_sets := fn_at(table, S_ALLOCATE_DESC_SETS) as Fn3
+        mut err: String = vk_error(allocate_sets(device, alloc_info, out), "vkAllocateDescriptorSets")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        set := memory::get64(out, 0)
+        self.next_set += 1
+        write_set(table, device, set, handle, size)
+
+        bind_pipeline := fn_at(table, S_CMD_BIND_PIPELINE) as Fn3
+        bind_pipeline(self.command, 1, plan.pipeline)
+        sets := arena.alloc_bytes(8, 8) as u64
+        memory::put64(sets, 0, set)
+        bind_sets := fn_at(table, S_CMD_BIND_DESC_SETS) as Fn8
+        bind_sets(self.command, 1, plan.layout, 0, 1, sets, 0, 0)
+        dispatch := fn_at(table, S_CMD_DISPATCH) as Fn4
+        dispatch(self.command, groups, 1, 1)
+        // Shader writes become visible to later shader reads, shader writes and transfers.
+        record_barrier(table, self.command, STAGE_COMPUTE, STAGE_COMPUTE_AND_TRANSFER, ACCESS_SHADER_WRITE,
+            ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ)
+        return String("")
+    }
+
+    // Records a copy of `size` bytes from buffer `source` to buffer `target`. A barrier after it makes the
+    // copied data visible to later dispatches and copies.
+    pub fun copy(mut self, source: u64, target: u64, size: u64) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        when self.submitted {
+            return String("the batch was already submitted")
+        }
+        table := self.table as u64
+        mut arena := arena::Arena::with_capacity(64)
+        region := arena.alloc_bytes(24, 8) as u64
+        memory::zero(region, 24)
+        memory::put64(region, 16, size)
+        cmd_copy := fn_at(table, S_CMD_COPY_BUFFER) as Fn5
+        cmd_copy(self.command, source, target, 1, region)
+        record_barrier(table, self.command, STAGE_TRANSFER, STAGE_COMPUTE_AND_TRANSFER, ACCESS_TRANSFER_WRITE,
+            ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE)
+        return String("")
+    }
+
+    // Ends the command buffer and submits it to the queue. Returns at once.
+    pub fun submit(mut self) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        when self.submitted {
+            return String("the batch was already submitted")
+        }
+        table := self.table as u64
+        device := self.device
+        mut arena := arena::Arena::with_capacity(256)
+
+        end_cmd := fn_at(table, S_END_CMD) as Fn1
+        mut err: String = vk_error(end_cmd(self.command), "vkEndCommandBuffer")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        fence := arena.alloc_bytes(8, 8) as u64
+        memory::put64(fence, 0, self.fence)
+        reset_fences := fn_at(table, S_RESET_FENCES) as Fn3
+        err = vk_error(reset_fences(device, 1, fence), "vkResetFences")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        command := arena.alloc_bytes(8, 8) as u64
+        memory::put64(command, 0, self.command)
+        submit := arena.alloc_bytes(72, 8) as u64
+        memory::zero(submit, 72)
+        memory::put32(submit, 0, 4)
+        memory::put32(submit, 40, 1)
+        memory::put64(submit, 48, command)
+        queue_submit := fn_at(table, S_QUEUE_SUBMIT) as Fn4
+        err = vk_error(queue_submit(self.queue, 1, submit, self.fence), "vkQueueSubmit")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        self.submitted = true
+        return String("")
+    }
+
+    // Blocks until the GPU has finished the submitted batch. "" on success.
+    pub fun wait(self) -> String {
+        when !self.submitted {
+            return String("the batch was not submitted")
+        }
+        return vk_error(wait_fence(self.table as u64, self.device, self.fence, WAIT_FOREVER), "vkWaitForFences")
     }
 }

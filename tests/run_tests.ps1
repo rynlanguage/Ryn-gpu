@@ -1,5 +1,6 @@
 # Runs the ryn-gpu test programs on the local Vulkan device and checks their output.
 # Requires `ryn` on PATH and a Vulkan driver with a compute queue.
+param([switch]$Validation)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $failures = 0
@@ -31,6 +32,27 @@ Check "release_loop releases every object" ($r.Out -notmatch "not released") "ou
 $r = Invoke-Ryn (Join-Path $root "tests\pool_checks")
 Check "pool_checks all pass" ($r.Code -eq 0 -and $r.Out -match "failures=0") "exit=$($r.Code) out=$($r.Out)"
 
+# 2c. One batch with copies and dependent dispatches: correct only if the barriers work
+#     (tests/batch_chain/src/main.ryn; removing the barriers gives mismatches=1000).
+$r = Invoke-Ryn (Join-Path $root "tests\batch_chain")
+Check "batch_chain barriers order copies and dispatches" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
+
+# 2d. Optional: the same programs under the Khronos validation layer. Off by default, because the
+#     NVIDIA Optimus layer that the loader adds first crashes the instance (see README); it is disabled
+#     for these runs. Enable with: powershell -File tests\run_tests.ps1 -Validation
+if ($Validation) {
+    $env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
+    $env:DISABLE_LAYER_NV_OPTIMUS_1 = "1"
+    try {
+        foreach ($dir in @("examples\hello_gpu", "tests\release_loop", "tests\pool_checks", "tests\batch_chain")) {
+            $r = Invoke-Ryn (Join-Path $root $dir)
+            Check "validation clean: $dir" ($r.Code -eq 0 -and $r.Out -notmatch "Validation (Error|Warning)") "exit=$($r.Code) out=$($r.Out)"
+        }
+    } finally {
+        $env:VK_INSTANCE_LAYERS = $null
+        $env:DISABLE_LAYER_NV_OPTIMUS_1 = $null
+    }
+}
 # 3. Negative control: with a wrong expected formula every value must mismatch, so the check above
 #    cannot pass by accident (the kernel really runs and writes the data).
 $neg = Join-Path $env:TEMP "rgpu_negative_control"
