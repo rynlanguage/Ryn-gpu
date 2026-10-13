@@ -1,0 +1,7 @@
+// out[i] = 2.5 * x[i] + y[i]
+kernel saxpy(x: f32[], y: f32[], out: f32[]) {
+    i := global_id()
+    when i < len(out) {
+        out[i] = 2.5 * x[i] + y[i]
+    }
+}

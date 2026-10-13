@@ -1,0 +1,7 @@
+// values[i] = 2 * values[i] + 1
+kernel add_one(values: u32[]) {
+    i := global_id()
+    when i < len(values) {
+        values[i] = values[i] * 2 + 1
+    }
+}

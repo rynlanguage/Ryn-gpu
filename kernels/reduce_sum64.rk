@@ -1,0 +1,24 @@
+// out[g] = sum of in[64 g .. 64 g + 63] (elements past the end count as 0)
+kernel reduce_sum64(input: u32[], output: u32[]) {
+    shared tile: u32[64]
+    lane := local_id()
+    group := group_id()
+    index := global_id()
+    mut loaded: u32 = 0
+    when index < len(input) {
+        loaded = input[index]
+    }
+    tile[lane] = loaded
+    barrier()
+    mut stride: u32 = 32
+    while stride > 0 {
+        when lane < stride {
+            tile[lane] = tile[lane] + tile[lane + stride]
+        }
+        barrier()
+        stride = stride / 2
+    }
+    when lane == 0 {
+        output[group] = tile[0]
+    }
+}

@@ -14,10 +14,42 @@ The kernels are SPIR-V modules that Ryn code builds at run time.
 | 4. GPU memory management | basic: device-local buffers in a 64 MiB pool block, staging transfers, object counter. Not yet: suballocator with free lists, RAM/VRAM offloading, reusable staging |
 | 5. First compute kernel | done: kernels built by Ryn code run on the GTX 1650 |
 | 6. Sync and async execution | done for one queue: batches record copies and dispatches with barriers, submit returns at once, `wait`/`poll`. Not yet: semaphores, multi-queue |
-| 7. Ryn -> SPIR-V | partly: a SPIR-V builder in Ryn and kernels built with it (u32 and f32, storage buffers, workgroup memory, barriers, loops, builtins). Not yet: a compiler from Ryn source text to SPIR-V; kernels are written as builder calls |
-| 8. Tensor operations, optimisations | started: reduction (`reduce_sum64`) and saxpy. No matrix multiply, prefix sum, FP16/BF16, kernel fusion |
+| 7. Ryn -> SPIR-V | done for a kernel subset: src/compiler.ryn compiles Ryn-syntax kernel sources (kernels/*.rk) to SPIR-V through the builder in src/spirv.ryn. Not yet: structs, vectors, atomics, f16/bf16, several kernels per file, a kernel cache |
+| 8. Tensor operations, optimisations | started: reduction and saxpy, both compiled from source. No matrix multiply, prefix sum, FP16/BF16, kernel fusion |
 | 9. Multi-GPU, other backends | not started |
 
+## Kernel language (`kernels/*.rk`, compiled by `src/compiler.ryn`)
+
+A source file holds one kernel. Parameters `name: u32[]` or `name: f32[]` are storage buffers, bound at 0, 1, ...
+in the order written. Every workgroup has 64 invocations.
+
+```
+kernel reduce_sum64(input: u32[], output: u32[]) {
+    shared tile: u32[64]
+    lane := local_id()
+    ...
+    barrier()
+    mut stride: u32 = 32
+    while stride > 0 {
+        when lane < stride { tile[lane] = tile[lane] + tile[lane + stride] }
+        barrier()
+        stride = stride / 2
+    }
+    when lane == 0 { output[group] = tile[0] }
+}
+```
+
+- Statements: `name := e` (immutable, inferred), `name: T = e`, `mut name: T = e` (mutable, assigned with `=`, `+=`,
+  `-=`), `buf[i] = e`, `shared name: u32[N]`, `when c { } else { }` / `else when`, `while c { }`, `barrier()`.
+- Expressions: `+ - * /` and `%` (u32; `/` and `%` are unsigned, `%` is not defined for f32), comparisons,
+  `&& || !`, unary `-` on f32, `e as T` between u32 and f32, literals (`3` is u32, `2.5` is f32), and
+  `global_id()`, `local_id()`, `group_id()` (u32), `len(buf)` (u32).
+- Types never convert implicitly; a mismatch is an error. Errors name the line: `line 2: unknown name`.
+
+The compiler is three passes over one struct: `lex` (bytes -> tokens; float literals become their f32 bit
+patterns), the parser (tokens -> nodes in a flat array linked by `next`), and `gen_kernel` (nodes -> SPIR-V).
+Mutable locals become function variables created at the start of the entry block; everything else is an SSA
+value.
 ## Kernels
 
 `src/kernels.ryn` contains the kernels. Each one is a Ryn function that builds a module with `spirv::Module`
@@ -67,7 +99,9 @@ is safe.
 - `src/spirv.ryn` - `Module`: builds a SPIR-V 1.3 compute module. Sections are kept apart and written in the
   order the logical layout requires; types and constants are cached; blocks are explicit (`selection_merge`,
   `branch_if`, `loop_merge`, `label_id`).
-- `src/kernels.ryn` - the kernels above.
+- `src/compiler.ryn` - the compiler from kernel source to SPIR-V (`compiler::compile(source) -> Compiled`).
+- `kernels/*.rk` - kernel sources: `add_one.rk`, `saxpy.rk`, `reduce_sum64.rk`.
+- `src/kernels.ryn` - the same kernels written directly as builder calls (reference for the builder).
 - `examples/hello_gpu` - detect -> allocate -> upload -> run -> download -> verify -> release.
 - `tests/release_loop` - 40 rounds of open, upload, run, download and release.
 - `tests/pool_checks` - pool placement, pool reclamation, object counter, 1 MiB round trip.
@@ -76,6 +110,8 @@ is safe.
 - `tests/reduce_check` - workgroup sums of 1000 values; checked against closed-form range sums.
 - `tests/barrier_check` - mirror-lane reads across warps, with a delayed upper warp.
 - `tests/float_check` - f32 `saxpy`, exact equality.
+- `tests/compile_check` - compiles `kernels/*.rk` from source, runs them on the GPU (exact results), and checks
+  that five bad sources are rejected with the right line.
 - `tests/run_tests.ps1` - runs all programs plus a negative control and checks the leak report.
   `-Validation` also runs the programs under the Khronos validation layer and fails on any message.
 
@@ -91,7 +127,7 @@ needed for `spirv-dis` / `spirv-val` when inspecting modules by hand.
 
 ## Verified
 
-- `tests/run_tests.ps1` passes: 11 checks (8 more with `-Validation`) including the negative control (a wrong expected formula gives
+- `tests/run_tests.ps1` passes: 12 checks (9 more with `-Validation`) including the negative control (a wrong expected formula gives
   `mismatches=1000`). The leak report is checked on every program.
 - `-Validation`: the Khronos validation layer reports no messages for any program (SPIR-V of every kernel
   is validated by the driver's layer when the shader module is created).
@@ -109,8 +145,9 @@ needed for `spirv-dis` / `spirv-val` when inspecting modules by hand.
 
 ## Known problems
 
-- The kernels are written as builder calls, not parsed from Ryn source. There is no compiler from Ryn text yet.
-- No kernel cache: each `kernels::...()` call builds the module again.
+- The compiler handles one kernel per file, 64-invocation workgroups, u32 and f32 scalars, storage buffers and
+  u32 shared arrays. No structs, vectors, atomics, f16/bf16, function calls or user functions.
+- There is no kernel cache: each compile and each `compute_words` builds the pipeline again.
 - The pool is linear: a long-lived buffer keeps the space of released buffers before it occupied until the
   whole block is free.
 - Upload and download allocate and free a staging buffer per call; there is no reusable staging pool yet.

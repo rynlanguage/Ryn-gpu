@@ -1,0 +1,188 @@
+// Compiles the kernel sources in kernels/ (Ryn subset -> SPIR-V) and runs them on the GPU:
+//   add_one.rk, saxpy.rk and reduce_sum64.rk must give exact results;
+//   bad sources (type errors, unknown names, syntax errors) must be rejected with a message naming the line.
+
+use rgpu::vk
+use rgpu::compiler
+use rgpu::memory
+use std::fs
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+
+fun compile_file(path: str) -> compiler::Compiled {
+    return compiler::compile(fs::read_file(path))
+}
+
+fun add_one_check() -> u64 {
+    gpu := vk::open()
+    compiled := compile_file("../../kernels/add_one.rk")
+    when !compiled.error.is_empty() {
+        print("add_one.rk: {}", compiled.error.clone())
+        return COUNT
+    }
+    buffer := gpu.buffer(BYTES)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(buffer.handle, BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    run_error := kernel.run(buffer.handle, BYTES, 16)
+    download_error := gpu.download(buffer.handle, BYTES, host)
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(host, j * 4) != (2 * j + 1) as u32 {
+            bad += 1
+        }
+        j += 1
+    }
+    memory::release(host)
+    when !upload_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("add_one run errors: [{}] [{}] [{}]", upload_error, run_error, download_error)
+        return COUNT
+    }
+    return bad
+}
+
+fun saxpy_check() -> u64 {
+    gpu := vk::open()
+    compiled := compile_file("../../kernels/saxpy.rk")
+    when !compiled.error.is_empty() {
+        print("saxpy.rk: {}", compiled.error.clone())
+        return COUNT
+    }
+    x := gpu.buffer(BYTES)
+    y := gpu.buffer(BYTES)
+    out := gpu.buffer(BYTES)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        p := (host + i * 4) as *f32
+        *p = i as f32
+        i += 1
+    }
+    upload_x := gpu.upload(x.handle, BYTES, host)
+    mut j: u64 = 0
+    while j < COUNT {
+        p := (host + j * 4) as *f32
+        *p = 0.5
+        j += 1
+    }
+    upload_y := gpu.upload(y.handle, BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(x.handle)
+    handles.push(y.handle)
+    handles.push(out.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+    sizes.push(BYTES)
+    run_error := kernel.run_all(handles, sizes, 16)
+    download_error := gpu.download(out.handle, BYTES, host)
+    mut bad: u64 = 0
+    mut k: u64 = 0
+    while k < COUNT {
+        expected := 2.5 * (k as f32) + 0.5
+        p := (host + k * 4) as *f32
+        when *p != expected {
+            bad += 1
+        }
+        k += 1
+    }
+    memory::release(host)
+    when !upload_x.is_empty() || !upload_y.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("saxpy run errors: [{}] [{}] [{}] [{}]", upload_x, upload_y, run_error, download_error)
+        return COUNT
+    }
+    return bad
+}
+
+fun reduce_check() -> u64 {
+    gpu := vk::open()
+    compiled := compile_file("../../kernels/reduce_sum64.rk")
+    when !compiled.error.is_empty() {
+        print("reduce_sum64.rk: {}", compiled.error.clone())
+        return 16
+    }
+    input := gpu.buffer(BYTES)
+    output := gpu.buffer(64)
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(input.handle, BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(BYTES)
+    sizes.push(64)
+    run_error := kernel.run_all(handles, sizes, 16)
+    download_error := gpu.download(output.handle, 64, host)
+    mut bad: u64 = 0
+    mut g: u64 = 0
+    while g < 16 {
+        first := g * 64
+        last := when first + 63 < COUNT { first + 63 } else { COUNT - 1 }
+        mut expected: u64 = 0
+        mut e: u64 = first
+        while e <= last {
+            expected += e
+            e += 1
+        }
+        when memory::get32(host, g * 4) != expected as u32 {
+            bad += 1
+        }
+        g += 1
+    }
+    memory::release(host)
+    when !upload_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("reduce run errors: [{}] [{}] [{}]", upload_error, run_error, download_error)
+        return 16
+    }
+    return bad
+}
+
+// Each source must be rejected; the message must name the line of the first problem.
+fun rejected(label: str, source: str, expected_line: str) -> u64 {
+    result := compiler::compile(String(source))
+    when result.error.is_empty() {
+        print("{} was accepted but must be rejected", label)
+        return 1
+    }
+    mut prefix := String("line ")
+    prefix.append(expected_line)
+    prefix.append(": ")
+    when !result.error.starts_with(prefix) {
+        print("{}: wrong line: {}", label, result.error.clone())
+        return 1
+    }
+    print("{}: {}", label, result.error.clone())
+    return 0
+}
+
+fun main() -> i32 {
+    add_bad := add_one_check()
+    saxpy_bad := saxpy_check()
+    reduce_bad := reduce_check()
+    print("add_one mismatches={} saxpy mismatches={} reduce mismatches={}", add_bad, saxpy_bad, reduce_bad)
+
+    mut rejects: u64 = 0
+    rejects += rejected("mixed types", "kernel k(x: f32[]) {\n    x[0] = 1\n}\n", "2")
+    rejects += rejected("unknown name", "kernel k(x: u32[]) {\n    x[0] = missing\n}\n", "2")
+    rejects += rejected("syntax", "kernel k(x: u32[]) {\n    x[0] = = 1\n}\n", "2")
+    rejects += rejected("assign immutable", "kernel k(x: u32[]) {\n    v := 1\n    v = 2\n}\n", "3")
+    rejects += rejected("bad character", "kernel k(x: u32[]) {\n    x[0] = 1 # 2\n}\n", "2")
+    print("rejected sources with the right line: {} of 5", 5 - rejects)
+
+    failures := add_bad + saxpy_bad + reduce_bad + rejects
+    return failures as i32
+}

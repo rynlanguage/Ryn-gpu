@@ -38,6 +38,20 @@ const OP_MEMBER_DECORATE: u32 = 72
 const OP_IADD: u32 = 128
 const OP_FADD: u32 = 129
 const OP_FMUL: u32 = 133
+const OP_FSUB: u32 = 131
+const OP_FDIV: u32 = 136
+const OP_FNEGATE: u32 = 127
+const OP_CONVERT_F_TO_U: u32 = 109
+const OP_CONVERT_U_TO_F: u32 = 112
+const OP_FORD_EQUAL: u32 = 180
+const OP_FORD_NOT_EQUAL: u32 = 182
+const OP_FORD_LESS_THAN: u32 = 184
+const OP_FORD_GREATER_THAN: u32 = 186
+const OP_FORD_LESS_THAN_EQUAL: u32 = 188
+const OP_FORD_GREATER_THAN_EQUAL: u32 = 190
+const OP_LOGICAL_OR: u32 = 166
+const OP_LOGICAL_AND: u32 = 167
+const OP_LOGICAL_NOT: u32 = 168
 const OP_ISUB: u32 = 130
 const OP_IMUL: u32 = 132
 const OP_UDIV: u32 = 134
@@ -181,6 +195,7 @@ pub struct Module {
     pub fconst_values: Vec<u32>,
     pub fconst_ids: Vec<u32>,
     pub ptr_fn_u32_t: u32,
+    pub ptr_fn_f32_t: u32,
     pub const_values: Vec<u32>,
     pub const_ids: Vec<u32>,
 }
@@ -212,6 +227,7 @@ extend Module {
             fconst_values: Vec<u32>(),
             fconst_ids: Vec<u32>(),
             ptr_fn_u32_t: 0,
+            ptr_fn_f32_t: 0,
             const_values: Vec<u32>(),
             const_ids: Vec<u32>(),
         }
@@ -767,6 +783,113 @@ extend Module {
         return id
     }
 
+    pub fun fsub(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FSUB, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fdiv(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FDIV, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fnegate(mut self, a: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FNEGATE, ops3(t, id, a)))
+        return id
+    }
+
+    fun fcompare(mut self, opcode: u32, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(opcode, ops4(t, id, a, b)))
+        return id
+    }
+
+    // Ordered float comparisons; they give a bool.
+    pub fun feq(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_EQUAL, a, b)
+    }
+
+    pub fun fne(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_NOT_EQUAL, a, b)
+    }
+
+    pub fun flt(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_LESS_THAN, a, b)
+    }
+
+    pub fun fle(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_LESS_THAN_EQUAL, a, b)
+    }
+
+    pub fun fgt(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_GREATER_THAN, a, b)
+    }
+
+    pub fun fge(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_GREATER_THAN_EQUAL, a, b)
+    }
+
+    // Logical operations on bools (both operands are evaluated; the kernel language has no side effects).
+    pub fun logical_and(mut self, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_AND, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun logical_or(mut self, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_OR, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun logical_not(mut self, a: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_NOT, ops3(t, id, a)))
+        return id
+    }
+
+    // Conversions between u32 and f32 (round toward zero from float to unsigned).
+    pub fun to_u32(mut self, a: u32) -> u32 {
+        t := self.u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_CONVERT_F_TO_U, ops3(t, id, a)))
+        return id
+    }
+
+    pub fun to_f32(mut self, a: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_CONVERT_U_TO_F, ops3(t, id, a)))
+        return id
+    }
+
+    pub fun ptr_fn_f32_type(mut self) -> u32 {
+        when self.ptr_fn_f32_t == 0 {
+            f := self.f32_type()
+            id := self.new_id()
+            self.ptr_fn_f32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_FUNCTION, f)))
+        }
+        return self.ptr_fn_f32_t
+    }
+
+    // A function-local f32 variable starting at the constant `initial` (same placement rule as `local_u32`).
+    pub fun local_f32(mut self, initial: u32) -> u32 {
+        result := self.ptr_fn_f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_VARIABLE, ops4(result, id, STORAGE_FUNCTION, initial)))
+        return id
+    }
     // ---------------------------------------------------------------------------------------------------
     // Result
 
