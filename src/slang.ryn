@@ -8,17 +8,17 @@ use std::system
 use rgpu::memory
 use rgpu::vk
 
-type WinOpenFn = extern "C" fun(*u8, u32, u32, *u8, u32, u32, *u8) -> *u8
-type WinSizeFn = extern "C" fun(*u8, *u64) -> i32
-type WinReadFn = extern "C" fun(*u8, *u8, u32, *u32, *u8) -> i32
-type WinCloseFn = extern "C" fun(*u8) -> i32
-type WinWideFn = extern "C" fun(u32, u32, *u8, i32, *u8, i32) -> i32
+type SlangWinOpenFn = extern "C" fun(*u8, u32, u32, *u8, u32, u32, *u8) -> *u8
+type SlangWinSizeFn = extern "C" fun(*u8, *u64) -> i32
+type SlangWinReadFn = extern "C" fun(*u8, *u8, u32, *u32, *u8) -> i32
+type SlangWinCloseFn = extern "C" fun(*u8) -> i32
+type SlangWinWideFn = extern "C" fun(u32, u32, *u8, i32, *u8, i32) -> i32
 
-type PosixOpenFn = extern "C" fun(*u8, *u8) -> *u8
-type PosixSeekFn = extern "C" fun(*u8, i64, i32) -> i32
-type PosixTellFn = extern "C" fun(*u8) -> i64
-type PosixReadFn = extern "C" fun(*u8, u64, u64, *u8) -> u64
-type PosixCloseFn = extern "C" fun(*u8) -> i32
+type SlangPosixOpenFn = extern "C" fun(*u8, *u8) -> *u8
+type SlangPosixSeekFn = extern "C" fun(*u8, i64, i32) -> i32
+type SlangPosixTellFn = extern "C" fun(*u8) -> i64
+type SlangPosixReadFn = extern "C" fun(*u8, u64, u64, *u8) -> u64
+type SlangPosixCloseFn = extern "C" fun(*u8) -> i32
 
 pub struct SlangCompiled {
     pub words: Vec<u32>,
@@ -47,11 +47,11 @@ fun read_spv_windows(path: String) -> Vec<u32> {
     mut words := Vec<u32>()
     kernel := load_library("kernel32.dll")
     when pointer_is_null(kernel) { return words }
-    convert := load_symbol(kernel, "MultiByteToWideChar") as WinWideFn
-    open_fn := load_symbol(kernel, "CreateFileW") as WinOpenFn
-    size_fn := load_symbol(kernel, "GetFileSizeEx") as WinSizeFn
-    read_fn := load_symbol(kernel, "ReadFile") as WinReadFn
-    close_fn := load_symbol(kernel, "CloseHandle") as WinCloseFn
+    convert := load_symbol(kernel, "MultiByteToWideChar") as SlangWinWideFn
+    open_fn := load_symbol(kernel, "CreateFileW") as SlangWinOpenFn
+    size_fn := load_symbol(kernel, "GetFileSizeEx") as SlangWinSizeFn
+    read_fn := load_symbol(kernel, "ReadFile") as SlangWinReadFn
+    close_fn := load_symbol(kernel, "CloseHandle") as SlangWinCloseFn
 
     narrow := to_cstr_buf(path.clone())
     nlen := (path.len() + (1 as u64)) as i32
@@ -96,11 +96,11 @@ fun read_spv_posix(path: String) -> Vec<u32> {
     mut words := Vec<u32>()
     libc := load_library("libc.so.6")
     when pointer_is_null(libc) { return words }
-    fopen_fn := load_symbol(libc, "fopen") as PosixOpenFn
-    fseek_fn := load_symbol(libc, "fseek") as PosixSeekFn
-    ftell_fn := load_symbol(libc, "ftell") as PosixTellFn
-    fread_fn := load_symbol(libc, "fread") as PosixReadFn
-    fclose_fn := load_symbol(libc, "fclose") as PosixCloseFn
+    fopen_fn := load_symbol(libc, "fopen") as SlangPosixOpenFn
+    fseek_fn := load_symbol(libc, "fseek") as SlangPosixSeekFn
+    ftell_fn := load_symbol(libc, "ftell") as SlangPosixTellFn
+    fread_fn := load_symbol(libc, "fread") as SlangPosixReadFn
+    fclose_fn := load_symbol(libc, "fclose") as SlangPosixCloseFn
 
     pbuf := to_cstr_buf(path)
     mbuf := to_cstr_buf(String("rb"))
