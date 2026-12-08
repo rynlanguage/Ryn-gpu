@@ -68,6 +68,9 @@ const S_RESET_FENCES: u64 = 40
 const S_RESET_CMD: u64 = 41
 const S_CMD_COPY_BUFFER: u64 = 42
 const S_CMD_PIPELINE_BARRIER: u64 = 43
+const S_ENUM_DEVICE_EXTS: u64 = 44
+const S_GET_DEVICE_PROC: u64 = 45
+const S_ANTI_LAG_UPDATE_AMD: u64 = 46
 
 // Signatures. Every argument is passed as a 64-bit integer or pointer, which is how the
 // System V and Win64 conventions pass 32-bit Vulkan arguments too.
@@ -80,6 +83,7 @@ type Fn6 = extern "C" fun(u64, u64, u64, u64, u64, u64) -> i32
 type Fn8 = extern "C" fun(u64, u64, u64, u64, u64, u64, u64, u64) -> i32
 type Fn10 = extern "C" fun(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> i32
 type GetProcAddr = extern "C" fun(*u8, *u8) -> *u8
+type Fn2Void = extern "C" fun(u64, u64)
 
 const NO_INDEX: u32 = 4294967295
 const ALL_TYPES: u64 = 4294967295
@@ -227,6 +231,46 @@ fun proc(get: GetProcAddr, instance: *u8, name: str) -> *u8 {
 }
 
 // Stores the entry point `name` in `slot`. False when the loader does not know it.
+fun has_device_extension(table: u64, physical: u64, target: String) -> bool {
+    enum_addr := memory::get64(table, S_ENUM_DEVICE_EXTS * 8)
+    when enum_addr == 0 {
+        return false
+    }
+    enum_fn := fn_at(table, S_ENUM_DEVICE_EXTS) as Fn4
+    count_ptr := memory::alloc(8)
+    rc := enum_fn(physical, 0, count_ptr, 0)
+    count := memory::get32(count_ptr, 0) as u64
+    when rc != 0 || count == 0 {
+        memory::release(count_ptr)
+        return false
+    }
+    props := memory::alloc(count * 260)
+    rc2 := enum_fn(physical, 0, count_ptr, props)
+    mut found := false
+    when rc2 == 0 {
+        tlen := target.len()
+        mut i: u64 = 0
+        while i < count && !found {
+            base := props + i * 260
+            mut match_ok := true
+            mut j: u64 = 0
+            while j < tlen && match_ok {
+                when memory::get8(base, j) != (target.byte_at(j) as u8) {
+                    match_ok = false
+                }
+                j += 1
+            }
+            when match_ok && memory::get8(base, tlen) == (0 as u8) {
+                found = true
+            }
+            i += 1
+        }
+    }
+    memory::release(props)
+    memory::release(count_ptr)
+    return found
+}
+
 fun load_slot(table: u64, slot: u64, get: GetProcAddr, instance: *u8, name: str) -> bool {
     address := proc(get, instance, name)
     when pointer_is_null(address) {
@@ -282,6 +326,8 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     all = load_slot(table, S_WAIT_FENCES, get, instance, "vkWaitForFences") && all
     all = load_slot(table, S_RESET_FENCES, get, instance, "vkResetFences") && all
     all = load_slot(table, S_RESET_CMD, get, instance, "vkResetCommandBuffer") && all
+    _ := load_slot(table, S_ENUM_DEVICE_EXTS, get, instance, "vkEnumerateDeviceExtensionProperties")
+    _ := load_slot(table, S_GET_DEVICE_PROC, get, instance, "vkGetDeviceProcAddr")
     return all
 }
 
@@ -474,11 +520,25 @@ pub fun open() -> Gpu {
     memory::put32(queue_info, 20, chosen_family)
     memory::put32(queue_info, 24, 1)
     memory::put64(queue_info, 32, priority)
+    al_cstr := cstring::CString::from_text("VK_AMD_anti_lag")
+    anti_lag_ext := String("VK_AMD_anti_lag")
+    has_anti_lag := has_device_extension(gpu.table as u64, chosen, anti_lag_ext.clone())
     device_info := arena.alloc_bytes(72, 8) as u64
     memory::zero(device_info, 72)
     memory::put32(device_info, 0, 3)
     memory::put32(device_info, 20, 1)
     memory::put64(device_info, 24, queue_info)
+    when has_anti_lag {
+        al_feat := arena.alloc_bytes(24, 8) as u64
+        memory::zero(al_feat, 24)
+        memory::put32(al_feat, 0, 1000476000)
+        memory::put32(al_feat, 16, 1)
+        ext_list := arena.alloc_bytes(8, 8) as u64
+        memory::put64(ext_list, 0, al_cstr.as_ptr() as u64)
+        memory::put64(device_info, 8, al_feat)
+        memory::put32(device_info, 48, 1)
+        memory::put64(device_info, 56, ext_list)
+    }
     create_device := fn_at(gpu.table as u64, S_CREATE_DEVICE) as Fn4
     err = vk_error(create_device(chosen, device_info, 0, out), "vkCreateDevice")
     when !err.is_empty() {
@@ -486,6 +546,16 @@ pub fun open() -> Gpu {
         return gpu
     }
     gpu.device = memory::get64(out, 0)
+    when has_anti_lag {
+        gdpa_addr := memory::get64(gpu.table as u64, S_GET_DEVICE_PROC * 8)
+        when gdpa_addr != 0 {
+            gdpa := fn_at(gpu.table as u64, S_GET_DEVICE_PROC) as GetProcAddr
+            al_fn := proc(gdpa, gpu.device as *u8, "vkAntiLagUpdateAMD")
+            when !pointer_is_null(al_fn) {
+                memory::put64(gpu.table as u64, S_ANTI_LAG_UPDATE_AMD * 8, al_fn as u64)
+            }
+        }
+    }
 
     queue_out := arena.alloc_bytes(8, 8) as u64
     get_queue := fn_at(gpu.table as u64, S_GET_QUEUE) as Fn4
@@ -707,6 +777,36 @@ fun release_gpu(gpu: Gpu) {
 extend Gpu {
     pub fun ok(self) -> bool {
         return self.error.is_empty() && self.device != 0
+    }
+
+    pub fun anti_lag_supported(self) -> bool {
+        when pointer_is_null(self.table) || self.device == 0 {
+            return false
+        }
+        return memory::get64(self.table as u64, S_ANTI_LAG_UPDATE_AMD * 8) != 0
+    }
+
+    pub fun anti_lag_update(self, mode: u32, stage: u32, frame_index: u64, max_fps: u32) -> bool {
+        when !self.anti_lag_supported() {
+            return false
+        }
+        fn_addr := memory::get64(self.table as u64, S_ANTI_LAG_UPDATE_AMD * 8)
+        pres := memory::alloc(32)
+        memory::put32(pres, 0, 1000476002 as u32)
+        memory::put32(pres, 16, stage)
+        memory::put64(pres, 24, frame_index)
+
+        data := memory::alloc(32)
+        memory::put32(data, 0, 1000476001 as u32)
+        memory::put32(data, 16, mode)
+        memory::put32(data, 20, max_fps)
+        memory::put64(data, 24, pres)
+
+        call := fn_at(self.table as u64, S_ANTI_LAG_UPDATE_AMD) as Fn2Void
+        call(self.device, data)
+        memory::release(data)
+        memory::release(pres)
+        return true
     }
 
     // Vulkan objects created by this gpu and not released yet (buffers and compute pipelines).

@@ -22,6 +22,8 @@ const OP_TYPE_VECTOR: u32 = 23
 const OP_TYPE_RUNTIME_ARRAY: u32 = 29
 const OP_TYPE_STRUCT: u32 = 30
 const OP_TYPE_POINTER: u32 = 32
+const OP_EXT_INST_IMPORT: u32 = 11
+const OP_EXT_INST: u32 = 12
 const OP_TYPE_FUNCTION: u32 = 33
 const OP_TYPE_ARRAY: u32 = 28
 const OP_TYPE_FLOAT: u32 = 22
@@ -199,6 +201,7 @@ pub struct Module {
     pub ptr_fn_f32_t: u32,
     pub const_values: Vec<u32>,
     pub const_ids: Vec<u32>,
+    pub glsl_id: u32,
 }
 
 extend Module {
@@ -232,6 +235,7 @@ extend Module {
             ptr_fn_f32_t: 0,
             const_values: Vec<u32>(),
             const_ids: Vec<u32>(),
+            glsl_id: 0,
         }
         m.add_header(instr(OP_CAPABILITY, ops1(CAPABILITY_SHADER)))
         m.add_header(instr(OP_MEMORY_MODEL, ops2(ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450)))
@@ -836,6 +840,75 @@ extend Module {
         self.add_function(instr(OP_FNEGATE, ops3(t, id, a)))
         return id
     }
+
+    pub fun glsl_ext_id(mut self) -> u32 {
+        when self.glsl_id == 0 {
+            id := self.new_id()
+            mut ops := Vec<u32>()
+            ops.push(id)
+            ops.push(1280527431 as u32)
+            ops.push(1685353262 as u32)
+            ops.push(808793134 as u32)
+            ops.push(0 as u32)
+            self.add_header(instr(OP_EXT_INST_IMPORT, ops))
+            self.glsl_id = id
+        }
+        return self.glsl_id
+    }
+
+    pub fun glsl_f1(mut self, op: u32, a: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun glsl_f2(mut self, op: u32, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        ops.push(b)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun glsl_f3(mut self, op: u32, a: u32, b: u32, c: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        ops.push(b)
+        ops.push(c)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun fabs(mut self, a: u32) -> u32 { return self.glsl_f1(4 as u32, a) }
+    pub fun ffloor(mut self, a: u32) -> u32 { return self.glsl_f1(8 as u32, a) }
+    pub fun fsin(mut self, a: u32) -> u32 { return self.glsl_f1(13 as u32, a) }
+    pub fun fcos(mut self, a: u32) -> u32 { return self.glsl_f1(14 as u32, a) }
+    pub fun fsqrt(mut self, a: u32) -> u32 { return self.glsl_f1(31 as u32, a) }
+    pub fun fmin(mut self, a: u32, b: u32) -> u32 { return self.glsl_f2(37 as u32, a, b) }
+    pub fun fmax(mut self, a: u32, b: u32) -> u32 { return self.glsl_f2(40 as u32, a, b) }
+    pub fun fclamp(mut self, a: u32, lo: u32, hi: u32) -> u32 { return self.glsl_f3(43 as u32, a, lo, hi) }
 
     fun fcompare(mut self, opcode: u32, a: u32, b: u32) -> u32 {
         t := self.bool_type()

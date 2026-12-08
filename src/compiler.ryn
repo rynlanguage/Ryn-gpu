@@ -1399,8 +1399,67 @@ extend Compiler {
         when name == String("hash3d") {
             return self.gen_hash3d(node)
         }
-        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d and hash3d)")
+        when name == String("sqrt") { return self.gen_fmath1(node, 0) }
+        when name == String("abs") { return self.gen_fmath1(node, 1) }
+        when name == String("floor") { return self.gen_fmath1(node, 2) }
+        when name == String("sin") { return self.gen_fmath1(node, 3) }
+        when name == String("cos") { return self.gen_fmath1(node, 4) }
+        when name == String("min") { return self.gen_fmath2(node, 0) }
+        when name == String("max") { return self.gen_fmath2(node, 1) }
+        when name == String("clamp") { return self.gen_fclamp(node) }
+        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d, hash3d, sqrt, abs, floor, sin, cos, min, max, clamp)")
         return Val { id: 0, ty: TY_U32 }
+    }
+
+    fun gen_fmath1(mut self, node: u64, which: i32) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b != 0 {
+            self.fail_node(node, "expected 1 f32 argument")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        v := self.gen_expr(n.a)
+        when v.ty != TY_F32 {
+            self.fail_node(node, "expected f32 argument")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id := when which == 0 { self.m.fsqrt(v.id) }
+            else when which == 1 { self.m.fabs(v.id) }
+            else when which == 2 { self.m.ffloor(v.id) }
+            else when which == 3 { self.m.fsin(v.id) }
+            else { self.m.fcos(v.id) }
+        return Val { id: id, ty: TY_F32 }
+    }
+
+    fun gen_fmath2(mut self, node: u64, which: i32) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c != 0 {
+            self.fail_node(node, "expected 2 f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        a := self.gen_expr(n.a)
+        b := self.gen_expr(n.b)
+        when a.ty != TY_F32 || b.ty != TY_F32 {
+            self.fail_node(node, "expected f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id := when which == 0 { self.m.fmin(a.id, b.id) } else { self.m.fmax(a.id, b.id) }
+        return Val { id: id, ty: TY_F32 }
+    }
+
+    fun gen_fclamp(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value != 0 {
+            self.fail_node(node, "clamp takes 3 f32 arguments: clamp(x, lo, hi)")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        x := self.gen_expr(n.a)
+        lo := self.gen_expr(n.b)
+        hi := self.gen_expr(n.c)
+        when x.ty != TY_F32 || lo.ty != TY_F32 || hi.ty != TY_F32 {
+            self.fail_node(node, "clamp expects f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        return Val { id: self.m.fclamp(x.id, lo.id, hi.id), ty: TY_F32 }
     }
 
     fun gen_hash_mix(mut self, initial: u32) -> Val {

@@ -1,0 +1,83 @@
+// End-to-end demo: GPU Raytracing (`rgpu::rt`) + AMD FSR 2 Temporal Upscaling (`rgpu::fsr2`) + AMD Anti-Lag 2.0 (`rgpu::antilag`).
+
+use rgpu::rt
+use rgpu::fsr2
+use rgpu::antilag
+
+fun fail(message: String) -> i32 {
+    echo "error: {message}"
+    return 2
+}
+
+fun main() -> i32 {
+    render_w: u32 = 426
+    render_h: u32 = 240
+    display_w: u32 = 640
+    display_h: u32 = 360
+
+    mut renderer := rt::RtRenderer::new(render_w, render_h)
+    when !renderer.ok() {
+        return fail(renderer.error.clone())
+    }
+    print("device: {}", renderer.device_name())
+
+    mut upscaler := fsr2::Fsr2Context::new(render_w, render_h, display_w, display_h)
+    when !upscaler.ok() {
+        renderer.release()
+        return fail(upscaler.error.clone())
+    }
+    upscaler.set_sharpness(0.80 as f32)
+
+    mut al := antilag::AntiLag2::new(renderer.gpu.table, renderer.gpu.device)
+    print("anti_lag_2: supported={}", al.is_supported())
+
+    mut scene := rt::RtScene::new(render_w, render_h)
+    scene.set_camera(0.0, 1.45, 4.6, 0.0, 0.75, 0.0)
+    scene.set_light(0.65, 1.0, 0.55)
+    scene.set_floor(true, 0.0, 0.25)
+    scene.add_sphere(0.0, 0.95, 0.0, 0.95, 0.92, 0.95, 1.0, 0.65)
+    scene.add_sphere(-2.1, 0.75, 0.6, 0.75, 0.95, 0.25, 0.22, 0.18)
+    scene.add_sphere(2.1, 0.75, 0.4, 0.75, 0.20, 0.88, 0.48, 0.22)
+    scene.add_box(-0.55, 0.0, 1.55, 0.45, 0.65, 2.35, 0.95, 0.75, 0.20, 0.15)
+
+    mut frame: u64 = 0
+    while frame < (4 as u64) {
+        _ := al.begin_input()
+        jit := fsr2::jitter_for_frame(frame)
+        scene.set_jitter(jit.x, jit.y)
+
+        rerr := renderer.render(scene.clone())
+        when !rerr.is_empty() {
+            upscaler.release()
+            renderer.release()
+            return fail(rerr)
+        }
+
+        uerr := upscaler.upscale(renderer.pixels_ptr(), jit.x, jit.y, frame == (0 as u64))
+        when !uerr.is_empty() {
+            upscaler.release()
+            renderer.release()
+            return fail(uerr)
+        }
+
+        _ := al.end_present()
+        frame += (1 as u64)
+    }
+
+    sky_px := upscaler.pixel(10 as u32, 10 as u32)
+    center_px := upscaler.pixel(320 as u32, 180 as u32)
+    floor_px := upscaler.pixel(320 as u32, 340 as u32)
+    print("fsr2 ({}x{} -> {}x{}): sky={} center={} floor={}", render_w, render_h, display_w, display_h, sky_px, center_px, floor_px)
+
+    saved := upscaler.write_ppm(String("rt_fsr2_output.ppm"))
+    when saved {
+        print("saved: rt_fsr2_output.ppm")
+    }
+
+    upscaler.release()
+    renderer.release()
+    when sky_px == (0 as u32) || center_px == (0 as u32) || sky_px == center_px {
+        return 1
+    }
+    return 0
+}

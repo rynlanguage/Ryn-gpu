@@ -1,0 +1,6 @@
+name: rt-fsr2-demo
+version: 0.1.0
+owner: v3nn7
+dependencies:
+  rgpu:
+    path: ../..

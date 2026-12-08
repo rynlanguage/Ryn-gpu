@@ -1,0 +1,57 @@
+// GPU Raytracing demo using `rgpu::rt`.
+// Renders spheres, a box, shadows, reflections, and a checkerboard floor on the GPU.
+
+use rgpu::rt
+
+fun fail(message: String) -> i32 {
+    echo "error: {message}"
+    return 2
+}
+
+fun main() -> i32 {
+    width: u32 = 640
+    height: u32 = 360
+
+    mut renderer := rt::RtRenderer::new(width, height)
+    when !renderer.ok() {
+        return fail(renderer.error.clone())
+    }
+    name := renderer.device_name()
+    print("device: {}", name)
+
+    mut scene := rt::RtScene::new(width, height)
+    scene.set_camera(0.0, 1.45, 4.6, 0.0, 0.75, 0.0)
+    scene.set_light(0.65, 1.0, 0.55)
+    scene.set_floor(true, 0.0, 0.25)
+
+    // Center mirror-like sphere
+    scene.add_sphere(0.0, 0.95, 0.0, 0.95, 0.92, 0.95, 1.0, 0.65)
+    // Red matte/glossy sphere
+    scene.add_sphere(-2.1, 0.75, 0.6, 0.75, 0.95, 0.25, 0.22, 0.18)
+    // Emerald sphere
+    scene.add_sphere(2.1, 0.75, 0.4, 0.75, 0.20, 0.88, 0.48, 0.22)
+    // Gold box
+    scene.add_box(-0.55, 0.0, 1.55, 0.45, 0.65, 2.35, 0.95, 0.75, 0.20, 0.15)
+
+    err := renderer.render(scene)
+    when !err.is_empty() {
+        renderer.release()
+        return fail(err)
+    }
+
+    sky_px := renderer.pixel(10 as u32, 10 as u32)
+    center_px := renderer.pixel(320 as u32, 180 as u32)
+    floor_px := renderer.pixel(320 as u32, 340 as u32)
+    print("pixels: sky={} center={} floor={}", sky_px, center_px, floor_px)
+
+    saved := renderer.write_ppm(String("rt_output.ppm"))
+    when saved {
+        print("saved: rt_output.ppm ({}x{})", width, height)
+    }
+
+    renderer.release()
+    when sky_px == (0 as u32) || center_px == (0 as u32) || sky_px == center_px {
+        return 1
+    }
+    return 0
+}
