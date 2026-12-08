@@ -18,6 +18,12 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
     else { Write-Output "FAIL  $name :: $detail"; $script:failures++ }
 }
 
+# 0. Unit tests (CPU-only, no Vulkan device required).
+foreach ($unit in @("src\spirv.ryn", "src\memory.ryn")) {
+    $uout = & ryn test (Join-Path $root $unit) 2>&1 | Out-String
+    Check "ryn test $unit" ($LASTEXITCODE -eq 0 -and $uout -match "0 failed") "exit=$LASTEXITCODE out=$uout"
+}
+
 # 1. The end-to-end example: every value must be computed correctly.
 $r = Invoke-Ryn (Join-Path $root "examples\hello_gpu")
 Check "hello_gpu computes all values" ($r.Code -eq 0 -and $r.Out -match "mismatches=0") "exit=$($r.Code) out=$($r.Out)"
@@ -44,7 +50,7 @@ if ($Validation) {
     $env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
     $env:DISABLE_LAYER_NV_OPTIMUS_1 = "1"
     try {
-        foreach ($dir in @("examples\hello_gpu", "tests\release_loop", "tests\pool_checks", "tests\batch_chain", "tests\codegen_check", "tests\reduce_check", "tests\barrier_check", "tests\float_check", "tests\compile_check")) {
+        foreach ($dir in @("examples\hello_gpu", "tests\release_loop", "tests\pool_checks", "tests\batch_chain", "tests\codegen_check", "tests\reduce_check", "tests\barrier_check", "tests\float_check", "tests\compile_check", "tests\tensor_check")) {
             $r = Invoke-Ryn (Join-Path $root $dir)
             Check "validation clean: $dir" ($r.Code -eq 0 -and $r.Out -notmatch "Validation (Error|Warning)") "exit=$($r.Code) out=$($r.Out)"
         }
@@ -71,6 +77,9 @@ Check "float_check: f32 kernel computes exact results" ($r.Code -eq 0 -and $r.Ou
 # 2i. The compiler: kernels/*.rk (Ryn subset) compiled to SPIR-V and run; bad sources must be rejected with the line.
 $r = Invoke-Ryn (Join-Path $root "tests\compile_check")
 Check "compile_check: compiled kernels exact, bad sources rejected" ($r.Code -eq 0 -and $r.Out -match "add_one mismatches=0 saxpy mismatches=0 reduce mismatches=0" -and $r.Out -match "5 of 5|with the right line: 5") "exit=$($r.Code) out=$($r.Out)"
+# 2j. Stage 8 tensor kernels (prefix_sum.rk, reduce_f32.rk with shared f32, matmul.rk) + SHA-256 KernelCache.
+$r = Invoke-Ryn (Join-Path $root "tests\tensor_check")
+Check "tensor_check: prefix_sum, reduce_f32, matmul exact, SHA-256 cache works" ($r.Code -eq 0 -and $r.Out -match "prefix_sum mismatches=0 reduce_f32 mismatches=0 matmul mismatches=0 disk_freelist_bad=0 cache_hits=3 cache_misses=3") "exit=$($r.Code) out=$($r.Out)"
 # 3. Negative control: with a wrong expected formula every value must mismatch, so the check above
 #    cannot pass by accident (the kernel really runs and writes the data).
 $neg = Join-Path $env:TEMP "rgpu_negative_control"

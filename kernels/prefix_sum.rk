@@ -1,0 +1,26 @@
+kernel prefix_sum64(input: u32[], output: u32[]) {
+    shared tile: u32[64]
+    i := global_id()
+    lane := local_id()
+    n := len(input)
+    when i < n {
+        tile[lane] = input[i]
+    } else {
+        tile[lane] = 0
+    }
+    barrier()
+    mut offset: u32 = 1
+    while offset < 64 {
+        mut next_val: u32 = tile[lane]
+        when lane >= offset {
+            next_val = next_val + tile[lane - offset]
+        }
+        barrier()
+        tile[lane] = next_val
+        barrier()
+        offset = offset * 2
+    }
+    when i < n {
+        output[i] = tile[lane]
+    }
+}

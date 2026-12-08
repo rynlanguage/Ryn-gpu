@@ -1,0 +1,241 @@
+// Stage 7/8 verification on the Vulkan device:
+//   - SHA-256 KernelCache hits/misses (rgpu::cache)
+//   - shared f32[64] workgroup reduction (kernels/reduce_f32.rk)
+//   - workgroup prefix sum scan (kernels/prefix_sum.rk)
+//   - 4x4 f32 matrix multiplication (kernels/matmul.rk)
+
+use rgpu::vk
+use rgpu::cache
+use rgpu::compiler
+use rgpu::memory
+use std::env
+use std::fs
+
+fun prefix_sum_check(kc: &mut cache::KernelCache) -> u64 {
+    src := fs::read_file("../../kernels/prefix_sum.rk")
+    first := kc.compile_cached(src.clone())
+    compiled := kc.compile_cached(src)
+    when !first.error.is_empty() || !compiled.error.is_empty() {
+        print("prefix_sum.rk: {}", compiled.error.clone())
+        return 64
+    }
+    gpu := vk::open()
+    bytes: u64 = 64 * 4
+    inp := gpu.buffer(bytes)
+    out := gpu.buffer(bytes)
+    host := memory::alloc(bytes)
+    mut i: u64 = 0
+    while i < 64 {
+        memory::put32(host, i * 4, (i + 1) as u32)
+        i += 1
+    }
+    u_err := gpu.upload(inp.handle, bytes, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(inp.handle)
+    handles.push(out.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(bytes)
+    sizes.push(bytes)
+    r_err := kernel.run_all(handles, sizes, 4)
+    d_err := gpu.download(out.handle, bytes, host)
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < 64 {
+        expected := ((j + 1) * (j + 2) / 2) as u32
+        when memory::get32(host, j * 4) != expected {
+            bad += 1
+        }
+        j += 1
+    }
+    memory::release(host)
+    when !u_err.is_empty() || !r_err.is_empty() || !d_err.is_empty() {
+        return 64
+    }
+    return bad
+}
+
+fun reduce_f32_check(kc: &mut cache::KernelCache) -> u64 {
+    src := fs::read_file("../../kernels/reduce_f32.rk")
+    first := kc.compile_cached(src.clone())
+    compiled := kc.compile_cached(src)
+    when !first.error.is_empty() || !compiled.error.is_empty() {
+        print("reduce_f32.rk: {}", compiled.error.clone())
+        return 2
+    }
+    gpu := vk::open()
+    in_bytes: u64 = 128 * 4
+    out_bytes: u64 = 2 * 4
+    inp := gpu.buffer(in_bytes)
+    out := gpu.buffer(out_bytes)
+    host_in := memory::alloc(in_bytes)
+    host_out := memory::alloc(out_bytes)
+    mut i: u64 = 0
+    while i < 128 {
+        p := (host_in + i * 4) as *f32
+        when i < 64 {
+            *p = 1.5
+        } else {
+            *p = 2.5
+        }
+        i += 1
+    }
+    u_err := gpu.upload(inp.handle, in_bytes, host_in)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(inp.handle)
+    handles.push(out.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(in_bytes)
+    sizes.push(out_bytes)
+    r_err := kernel.run_all(handles, sizes, 2)
+    d_err := gpu.download(out.handle, out_bytes, host_out)
+    g0 := *(host_out as *f32)
+    g1 := *((host_out + 4) as *f32)
+    mut bad: u64 = 0
+    when g0 != (96.0 as f32) { bad += 1 }
+    when g1 != (160.0 as f32) { bad += 1 }
+    memory::release(host_in)
+    memory::release(host_out)
+    when !u_err.is_empty() || !r_err.is_empty() || !d_err.is_empty() {
+        return 2
+    }
+    return bad
+}
+
+fun matmul_check(kc: &mut cache::KernelCache) -> u64 {
+    src := fs::read_file("../../kernels/matmul.rk")
+    first := kc.compile_cached(src.clone())
+    compiled := kc.compile_cached(src)
+    when !first.error.is_empty() || !compiled.error.is_empty() {
+        print("matmul.rk: {}", compiled.error.clone())
+        return 16
+    }
+    gpu := vk::open()
+    n: u64 = 16
+    mat_bytes: u64 = 256 * 4
+    dim_bytes: u64 = 4
+    a_buf := gpu.buffer(mat_bytes)
+    b_buf := gpu.buffer(mat_bytes)
+    c_buf := gpu.buffer(mat_bytes)
+    d_buf := gpu.buffer(dim_bytes)
+
+    host_a := memory::alloc(mat_bytes)
+    host_b := memory::alloc(mat_bytes)
+    host_c := memory::alloc(mat_bytes)
+    host_d := memory::alloc(dim_bytes)
+    memory::put32(host_d, 0, n as u32)
+
+    mut r: u64 = 0
+    while r < n {
+        mut c: u64 = 0
+        while c < n {
+            idx := r * n + c
+            pa := (host_a + idx * 4) as *f32
+            pb := (host_b + idx * 4) as *f32
+            *pa = (r + c + 1) as f32
+            *pb = ((r * 2) + c) as f32
+            c += 1
+        }
+        r += 1
+    }
+
+    e1 := gpu.upload(a_buf.handle, mat_bytes, host_a)
+    e2 := gpu.upload(b_buf.handle, mat_bytes, host_b)
+    e3 := gpu.upload(d_buf.handle, dim_bytes, host_d)
+
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(a_buf.handle)
+    handles.push(b_buf.handle)
+    handles.push(c_buf.handle)
+    handles.push(d_buf.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(mat_bytes)
+    sizes.push(mat_bytes)
+    sizes.push(mat_bytes)
+    sizes.push(dim_bytes)
+    r_err := kernel.run_all(handles, sizes, 4)
+    d_err := gpu.download(c_buf.handle, mat_bytes, host_c)
+
+    mut bad: u64 = 0
+    mut rr: u64 = 0
+    while rr < n {
+        mut cc: u64 = 0
+        while cc < n {
+            mut expected: f32 = 0.0
+            mut k: u64 = 0
+            while k < n {
+                av := *((host_a + (rr * n + k) * 4) as *f32)
+                bv := *((host_b + (k * n + cc) * 4) as *f32)
+                expected += av * bv
+                k += 1
+            }
+            got := *((host_c + (rr * n + cc) * 4) as *f32)
+            when got != expected {
+                bad += 1
+            }
+            cc += 1
+        }
+        rr += 1
+    }
+
+    memory::release(host_a)
+    memory::release(host_b)
+    memory::release(host_c)
+    memory::release(host_d)
+    when !e1.is_empty() || !e2.is_empty() || !e3.is_empty() || !r_err.is_empty() || !d_err.is_empty() {
+        return 16
+    }
+    return bad
+}
+
+fun disk_cache_and_freelist_check() -> u64 {
+    mut bad: u64 = 0
+    cache_dir := env::temp_dir()
+    mut kc1 := cache::KernelCache::with_dir(cache_dir.clone())
+    src := fs::read_file("../../kernels/add_one.rk")
+    c1 := kc1.compile_cached(src.clone())
+    when !c1.error.is_empty() {
+        bad += 1
+    }
+    mut kc2 := cache::KernelCache::with_dir(cache_dir)
+    c2 := kc2.compile_cached(src)
+    when !c2.error.is_empty() || kc2.disk_hits != (1 as u64) || kc2.misses != (0 as u64) {
+        bad += 1
+    }
+
+    gpu := vk::open()
+    buf_b := gpu.buffer(1048576)
+    mut reused_offset: u64 = 999999
+    when true {
+        buf_a := gpu.buffer(1048576)
+        when !buf_a.ok() || !buf_b.ok() {
+            return bad + 1
+        }
+        // buf_a drops here while buf_b stays alive; buf_b was at offset 0, so test freeing buf_b instead
+    }
+    // Better: hold buf_a, then free buf_b in inner scope? Let's test allocating b1 (offset 0), freeing b1 while b2 is alive!
+    mut reused_ok := false
+    when true {
+        keep := gpu.buffer(1048576)
+        when keep.ok() {
+            // buf_b stays at offset 0; buf_a (offset 1048576) was freed and reused by keep!
+            reused_ok = keep.pool_offset == (1048576 as u64) && gpu.pool_used() == (2097152 as u64)
+            reused_offset = keep.pool_offset
+        }
+    }
+    when !reused_ok {
+        bad += 1
+    }
+    return bad
+}
+
+fun main() {
+    mut kc := cache::KernelCache::new()
+    p_bad := prefix_sum_check(&mut kc)
+    r_bad := reduce_f32_check(&mut kc)
+    m_bad := matmul_check(&mut kc)
+    df_bad := disk_cache_and_freelist_check()
+    print("prefix_sum mismatches={} reduce_f32 mismatches={} matmul mismatches={} disk_freelist_bad={} cache_hits={} cache_misses={}", p_bad, r_bad, m_bad, df_bad, kc.hits, kc.misses)
+}

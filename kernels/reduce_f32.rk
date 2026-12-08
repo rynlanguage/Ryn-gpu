@@ -1,0 +1,23 @@
+kernel reduce_sum64_f32(input: f32[], output: f32[]) {
+    shared tile: f32[64]
+    i := global_id()
+    lane := local_id()
+    group := group_id()
+    when i < len(input) {
+        tile[lane] = input[i]
+    } else {
+        tile[lane] = 0.0
+    }
+    barrier()
+    mut stride: u32 = 32
+    while stride > 0 {
+        when lane < stride {
+            tile[lane] = tile[lane] + tile[lane + stride]
+        }
+        barrier()
+        stride = stride / 2
+    }
+    when lane == 0 {
+        output[group] = tile[0]
+    }
+}

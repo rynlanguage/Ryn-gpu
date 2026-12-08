@@ -1,0 +1,44 @@
+kernel matmul_f32(a: f32[], b: f32[], c: f32[], dims: u32[]) {
+    shared tile_a: f32[64]
+    shared tile_b: f32[64]
+    lane := local_id()
+    group := group_id()
+    n := dims[0]
+    tiles_per_row := (n + 7) / 8
+    tile_row := group / tiles_per_row
+    tile_col := group % tiles_per_row
+    ty := lane / 8
+    tx := lane % 8
+    row := tile_row * 8 + ty
+    col := tile_col * 8 + tx
+
+    mut sum: f32 = 0.0
+    mut t: u32 = 0
+    while t < n {
+        a_col := t + tx
+        when row < n && a_col < n {
+            tile_a[lane] = a[row * n + a_col]
+        } else {
+            tile_a[lane] = 0.0
+        }
+        b_row := t + ty
+        when b_row < n && col < n {
+            tile_b[lane] = b[b_row * n + col]
+        } else {
+            tile_b[lane] = 0.0
+        }
+        barrier()
+
+        mut k: u32 = 0
+        while k < 8 {
+            sum += tile_a[ty * 8 + k] * tile_b[k * 8 + tx]
+            k += 1
+        }
+        barrier()
+        t += 8
+    }
+
+    when row < n && col < n {
+        c[row * n + col] = sum
+    }
+}

@@ -1,6 +1,6 @@
 name: barrier-check
 version: 0.1.0
-owner: ryn-gpu
+owner: v3nn7
 dependencies:
   rgpu:
     path: ../..

@@ -89,6 +89,7 @@ const POOL_BYTES: u64 = 67108864
 // Memory property flags.
 const DEVICE_LOCAL: u32 = 1
 const HOST_VISIBLE: u32 = 2
+const HOST_COHERENT: u32 = 4
 
 // Buffer usage flags: STORAGE_BUFFER | TRANSFER_SRC | TRANSFER_DST, and TRANSFER_SRC | TRANSFER_DST.
 const USAGE_STORAGE: u32 = 35
@@ -102,6 +103,8 @@ const ST_POOL_USED: u64 = 16
 const ST_POOL_LIVE: u64 = 24
 const ST_POOL_TYPE: u64 = 32
 const ST_OUTSTANDING: u64 = 40
+const ST_POOL_FREE_HEAD: u64 = 48
+const ST_POOL_BUMP: u64 = 56
 
 // Descriptor sets a batch can hold (one per dispatch recorded into it).
 const BATCH_SETS: u32 = 256
@@ -147,6 +150,8 @@ pub struct Buffer {
     pub handle: u64,
     pub memory: u64,
     pub dedicated: bool,
+    pub pool_offset: u64,
+    pub pool_size: u64,
     pub size: u64,
     pub data: *u8,
     pub error: String,
@@ -280,27 +285,41 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     return all
 }
 
-// The first queue family of `physical` that supports compute, or NO_INDEX.
-fun compute_family(table: u64, physical: u64) -> u32 {
-    count := memory::alloc(8)
-    queues := fn_at(table, S_GET_QUEUE_FAMILIES) as Fn3
-    queues(physical, count, 0)
-    n := memory::get32(count, 0) as u64
-    mut found: u32 = NO_INDEX
-    when n > 0 {
-        props := memory::alloc(n * 24)
-        queues(physical, count, props)
-        mut j: u64 = 0
-        while j < n {
-            when found == NO_INDEX && (memory::get32(props, j * 24) & 2) != 0 {
-                found = j as u32
+    // The first queue family of `physical` that supports compute, or NO_INDEX.
+    fun compute_family_ex(table: u64, physical: u64, prefer_dedicated: bool) -> u32 {
+        count := memory::alloc(8)
+        queues := fn_at(table, S_GET_QUEUE_FAMILIES) as Fn3
+        queues(physical, count, 0)
+        n := memory::get32(count, 0) as u64
+        mut first_compute: u32 = NO_INDEX
+        mut dedicated: u32 = NO_INDEX
+        when n > 0 {
+            props := memory::alloc(n * 24)
+            queues(physical, count, props)
+            mut j: u64 = 0
+            while j < n {
+                flags := memory::get32(props, j * 24)
+                when (flags & 2) != 0 {
+                    when first_compute == NO_INDEX {
+                        first_compute = j as u32
+                    }
+                    when dedicated == NO_INDEX && (flags & 1) == 0 {
+                        dedicated = j as u32
+                    }
+                }
+                j += 1
             }
-            j += 1
+            memory::release(props)
         }
-        memory::release(props)
+        memory::release(count)
+        when prefer_dedicated && dedicated != NO_INDEX {
+            return dedicated
+        }
+        return first_compute
     }
-    memory::release(count)
-    return found
+
+fun compute_family(table: u64, physical: u64) -> u32 {
+    return compute_family_ex(table, physical, false)
 }
 
 // The index of a memory type allowed by `bits` that has every property flag in `required`, or NO_INDEX.
@@ -536,6 +555,111 @@ fun destroy_handle(table: u64, slot: u64, device: u64, handle: u64) {
     destroy(device, handle, 0)
 }
 
+fun pool_free_clear(state: u64) {
+    mut cur := memory::get64(state, ST_POOL_FREE_HEAD)
+    while cur != 0 {
+        nxt := memory::get64(cur, 0)
+        memory::release(cur)
+        cur = nxt
+    }
+    memory::put64(state, ST_POOL_FREE_HEAD, 0)
+    memory::put64(state, ST_POOL_BUMP, 0)
+    memory::put64(state, ST_POOL_USED, 0)
+}
+
+fun pool_free_insert(state: u64, offset: u64, size: u64) {
+    when size == 0 {
+        return
+    }
+    mut prev: u64 = 0
+    mut cur := memory::get64(state, ST_POOL_FREE_HEAD)
+    while cur != 0 && memory::get64(cur, 8) < offset {
+        prev = cur
+        cur = memory::get64(cur, 0)
+    }
+
+    mut merged_prev := false
+    when prev != 0 {
+        prev_off := memory::get64(prev, 8)
+        prev_sz := memory::get64(prev, 16)
+        when prev_off + prev_sz == offset {
+            memory::put64(prev, 16, prev_sz + size)
+            merged_prev = true
+        }
+    }
+
+    mut node := prev
+    when !merged_prev {
+        node = memory::alloc(24)
+        memory::put64(node, 0, cur)
+        memory::put64(node, 8, offset)
+        memory::put64(node, 16, size)
+        when prev != 0 {
+            memory::put64(prev, 0, node)
+        } else {
+            memory::put64(state, ST_POOL_FREE_HEAD, node)
+        }
+    }
+
+    when cur != 0 {
+        node_off := memory::get64(node, 8)
+        node_sz := memory::get64(node, 16)
+        cur_off := memory::get64(cur, 8)
+        cur_sz := memory::get64(cur, 16)
+        when node_off + node_sz == cur_off {
+            memory::put64(node, 16, node_sz + cur_sz)
+            memory::put64(node, 0, memory::get64(cur, 0))
+            memory::release(cur)
+        }
+    }
+}
+
+fun pool_alloc_sub(state: u64, needed: u64, alignment: u64, capacity: u64) -> Option<u64> {
+    mut prev: u64 = 0
+    mut cur := memory::get64(state, ST_POOL_FREE_HEAD)
+    while cur != 0 {
+        node_off := memory::get64(cur, 8)
+        node_sz := memory::get64(cur, 16)
+        aligned := align_up(node_off, alignment)
+        pad := aligned - node_off
+        when node_sz >= pad + needed {
+            tail := node_sz - (pad + needed)
+            next_node := memory::get64(cur, 0)
+            when pad > 0 && tail > 0 {
+                memory::put64(cur, 16, pad)
+                tail_node := memory::alloc(24)
+                memory::put64(tail_node, 0, next_node)
+                memory::put64(tail_node, 8, aligned + needed)
+                memory::put64(tail_node, 16, tail)
+                memory::put64(cur, 0, tail_node)
+            } else when pad > 0 {
+                memory::put64(cur, 16, pad)
+            } else when tail > 0 {
+                memory::put64(cur, 8, aligned + needed)
+                memory::put64(cur, 16, tail)
+            } else {
+                when prev != 0 {
+                    memory::put64(prev, 0, next_node)
+                } else {
+                    memory::put64(state, ST_POOL_FREE_HEAD, next_node)
+                }
+                memory::release(cur)
+            }
+            return Option::Some(aligned)
+        }
+        prev = cur
+        cur = memory::get64(cur, 0)
+    }
+
+    bump := memory::get64(state, ST_POOL_BUMP)
+    aligned := align_up(bump, alignment)
+    when aligned + needed <= capacity {
+        memory::put64(state, ST_POOL_BUMP, aligned + needed)
+        return Option::Some(aligned)
+    }
+    return Option::None
+}
+
 fun release_gpu(gpu: Gpu) {
     table := gpu.table as u64
     state := gpu.state as u64
@@ -555,6 +679,7 @@ fun release_gpu(gpu: Gpu) {
             free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
             free_memory(gpu.device, block, 0)
         }
+        pool_free_clear(state)
         destroy_device := fn_at(table, S_DESTROY_DEVICE) as Fn2
         destroy_device(gpu.device, 0)
     }
@@ -594,8 +719,9 @@ extend Gpu {
         return memory::get64(self.state as u64, ST_POOL_USED)
     }
 
-    // The device name from its properties ("NVIDIA GeForce GTX 1650").
+    // The device name from its properties ("AMD Radeon RX 6600 XT", etc.).
     pub fun device_name(self) -> String {
+        when pointer_is_null(self.properties) { return String("") }
         mut name := String("")
         mut at: u64 = 0
         while at < 256 && memory::get8(self.properties as u64, 20 + at) != 0 {
@@ -603,6 +729,90 @@ extend Gpu {
             at += 1
         }
         return name
+    }
+
+    pub fun vendor_id(self) -> u32 {
+        when pointer_is_null(self.properties) { return 0 as u32 }
+        return memory::get32(self.properties as u64, 8)
+    }
+
+    pub fun device_id(self) -> u32 {
+        when pointer_is_null(self.properties) { return 0 as u32 }
+        return memory::get32(self.properties as u64, 12)
+    }
+
+    pub fun device_type(self) -> u32 {
+        when pointer_is_null(self.properties) { return 0 as u32 }
+        return memory::get32(self.properties as u64, 16)
+    }
+
+    pub fun is_amd(self) -> bool => self.vendor_id() == (4098 as u32)
+    pub fun is_nvidia(self) -> bool => self.vendor_id() == (4318 as u32)
+    pub fun is_intel(self) -> bool => self.vendor_id() == (32902 as u32)
+
+    pub fun vendor_name(self) -> String {
+        v := self.vendor_id()
+        when v == (4098 as u32) { return String("AMD") }
+        when v == (4318 as u32) { return String("NVIDIA") }
+        when v == (32902 as u32) { return String("Intel") }
+        return String("Unknown")
+    }
+
+    pub fun vram_bytes(self) -> u64 {
+        when pointer_is_null(self.memory) { return 0 }
+        heap_count := memory::get32(self.memory as u64, 260) as u64
+        mut total: u64 = 0
+        mut i: u64 = 0
+        while i < heap_count && i < 16 {
+            off := 264 + i * 16
+            size := memory::get64(self.memory as u64, off)
+            flags := memory::get32(self.memory as u64, off + 8)
+            when (flags & (1 as u32)) != (0 as u32) {
+                total += size
+            }
+            i += 1
+        }
+        return total
+    }
+
+    // True when the GPU exposes host-visible device-local VRAM (e.g. AMD Smart Access Memory / ReBAR).
+    pub fun has_direct_vram(self) -> bool {
+        when pointer_is_null(self.memory) { return false }
+        count := memory::get32(self.memory as u64, 0) as u64
+        mut i: u64 = 0
+        while i < count && i < 32 {
+            flags := memory::get32(self.memory as u64, 4 + i * 8)
+            when (flags & (7 as u32)) == (7 as u32) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // Optimal 1D compute workgroup size for the detected GPU architecture (64 for AMD Radeon Wave64, 32 for NVIDIA).
+    pub fun recommended_workgroup_size(self) -> u32 {
+        when self.is_nvidia() { return 32 as u32 }
+        return 64 as u32
+    }
+
+    pub fun summary(self) -> String {
+        vram_mb := self.vram_bytes() / (1048576 as u64)
+        sam := when self.has_direct_vram() { ", Direct-VRAM/SAM" } else { "" }
+        dname := self.device_name()
+        vname := self.vendor_name()
+        return "{dname} ({vname}, {vram_mb} MB VRAM{sam})"
+    }
+
+    // Direct-VRAM storage buffer when AMD SAM / ReBAR is available; falls back to host-coherent staging.
+    pub fun direct_buffer(self, size: u64) -> Buffer {
+        when self.has_direct_vram() {
+            buf := self.make(size, USAGE_STORAGE, DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
+            when buf.ok() {
+                return buf
+            }
+        }
+        return self.make(size, USAGE_STORAGE, HOST_VISIBLE | HOST_COHERENT)
     }
 
     // A device-local storage buffer of `size` bytes, usable by kernels and as a copy source or target.
@@ -624,6 +834,8 @@ extend Gpu {
             handle: 0,
             memory: 0,
             dedicated: false,
+            pool_offset: 0,
+            pool_size: 0,
             size: size,
             data: null,
             error: String(""),
@@ -657,17 +869,23 @@ extend Gpu {
 
         pool_type := memory::get64(state, ST_POOL_TYPE) as u32
         pool_capacity := memory::get64(state, ST_POOL_CAPACITY)
-        offset := align_up(memory::get64(state, ST_POOL_USED), alignment)
-        in_pool := required == DEVICE_LOCAL && pool_capacity > 0 && ((bits >> pool_type) & 1) == 1 && offset + needed <= pool_capacity
-        when in_pool {
-            b.error = vk_error(bind(device, b.handle, memory::get64(state, ST_POOL_BLOCK), offset), "vkBindBufferMemory")
-            when !b.error.is_empty() {
+        pool_ok := required == DEVICE_LOCAL && pool_capacity > 0 && ((bits >> pool_type) & 1) == 1
+        when pool_ok {
+            sub := pool_alloc_sub(state, needed, alignment, pool_capacity)
+            when sub.is_some() {
+                offset := sub.unwrap()
+                b.error = vk_error(bind(device, b.handle, memory::get64(state, ST_POOL_BLOCK), offset), "vkBindBufferMemory")
+                when !b.error.is_empty() {
+                    pool_free_insert(state, offset, needed)
+                    return b
+                }
+                b.memory = memory::get64(state, ST_POOL_BLOCK)
+                b.pool_offset = offset
+                b.pool_size = needed
+                add_to(state, ST_POOL_USED, needed)
+                add_to(state, ST_POOL_LIVE, 1)
                 return b
             }
-            b.memory = memory::get64(state, ST_POOL_BLOCK)
-            memory::put64(state, ST_POOL_USED, offset + needed)
-            add_to(state, ST_POOL_LIVE, 1)
-            return b
         }
 
         index := memory_type(self.memory as u64, bits, required)
@@ -1147,9 +1365,15 @@ fun release_buffer(b: Buffer) {
             free_memory(device, b.memory, 0)
         } else {
             state := b.state as u64
-            sub_from(state, ST_POOL_LIVE, 1)
+            live_before := memory::get64(state, ST_POOL_LIVE)
+            when live_before > 0 {
+                sub_from(state, ST_POOL_LIVE, 1)
+            }
             when memory::get64(state, ST_POOL_LIVE) == 0 {
-                memory::put64(state, ST_POOL_USED, 0)
+                pool_free_clear(state)
+            } else {
+                sub_from(state, ST_POOL_USED, b.pool_size)
+                pool_free_insert(state, b.pool_offset, b.pool_size)
             }
         }
     }

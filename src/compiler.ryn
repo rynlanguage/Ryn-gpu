@@ -982,18 +982,45 @@ extend Compiler {
             self.advance()
             when self.is_sym(SY_LPAREN) {
                 self.advance()
-                mut argument: u64 = 0
+                mut arg_a: u64 = 0
+                mut arg_b: u64 = 0
+                mut arg_c: u64 = 0
+                mut arg_d: u64 = 0
                 when !self.is_sym(SY_RPAREN) {
-                    argument = self.parse_expr()
+                    arg_a = self.parse_expr()
                     when self.failed {
                         return 0
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_b = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_c = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_d = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
                     }
                 }
                 when !self.expect_sym(SY_RPAREN, "expected ')' after the arguments") {
                     return 0
                 }
                 mut call := node_of(NK_CALL, token)
-                call.a = argument
+                call.a = arg_a
+                call.b = arg_b
+                call.c = arg_c
+                call.value = arg_d
                 return self.push_node(call)
             }
             when self.is_sym(SY_LBRACKET) {
@@ -1312,8 +1339,13 @@ extend Compiler {
             return Val { id: 0, ty: TY_U32 }
         }
         when kind == NAME_SHARED {
+            when elem == TY_F32 {
+                pointer := self.m.shared_element_f32(array, index.id)
+                id := self.m.load_f32(pointer)
+                return Val { id: id, ty: TY_F32 }
+            }
             when elem != TY_U32 {
-                self.fail_node(node, "shared arrays hold u32 values")
+                self.fail_node(node, "shared arrays hold u32 or f32 values")
                 return Val { id: 0, ty: TY_U32 }
             }
             pointer := self.m.shared_element(array, index.id)
@@ -1335,6 +1367,10 @@ extend Compiler {
         n := self.nodes[node]
         name := self.tok_text(n.token)
         when name == String("len") {
+            when n.b != 0 {
+                self.fail_node(node, "len takes one buffer name")
+                return Val { id: 0, ty: TY_U32 }
+            }
             argument := n.a
             when argument == 0 || self.nodes[argument].kind != NK_NAME {
                 self.fail_node(node, "len takes one buffer name")
@@ -1357,8 +1393,74 @@ extend Compiler {
         when name == String("group_id") {
             return self.builtin_value(2, node)
         }
-        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id and len)")
+        when name == String("hash2d") {
+            return self.gen_hash2d(node)
+        }
+        when name == String("hash3d") {
+            return self.gen_hash3d(node)
+        }
+        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d and hash3d)")
         return Val { id: 0, ty: TY_U32 }
+    }
+
+    fun gen_hash_mix(mut self, initial: u32) -> Val {
+        c_mul := self.m.const_u32(1274126177)
+        s13 := self.m.const_u32(13)
+        s16 := self.m.const_u32(16)
+        shr13 := self.m.shr(initial, s13)
+        x1 := self.m.xor(initial, shr13)
+        m1 := self.m.mul(x1, c_mul)
+        shr16 := self.m.shr(m1, s16)
+        final_h := self.m.xor(m1, shr16)
+        return Val { id: final_h, ty: TY_U32 }
+    }
+
+    fun gen_hash2d(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value != 0 {
+            self.fail_node(node, "hash2d takes 3 u32 arguments: hash2d(x, z, seed)")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        vx := self.gen_expr(n.a)
+        vz := self.gen_expr(n.b)
+        vseed := self.gen_expr(n.c)
+        when vx.ty != TY_U32 || vz.ty != TY_U32 || vseed.ty != TY_U32 {
+            self.fail_node(node, "hash2d expects u32 arguments")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        c1 := self.m.const_u32(374761393)
+        c2 := self.m.const_u32(668265263)
+        px := self.m.mul(vx.id, c1)
+        pz := self.m.mul(vz.id, c2)
+        h0 := self.m.xor(vseed.id, px)
+        h1 := self.m.xor(h0, pz)
+        return self.gen_hash_mix(h1)
+    }
+
+    fun gen_hash3d(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value == 0 {
+            self.fail_node(node, "hash3d takes 4 u32 arguments: hash3d(x, y, z, seed)")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        vx := self.gen_expr(n.a)
+        vy := self.gen_expr(n.b)
+        vz := self.gen_expr(n.c)
+        vseed := self.gen_expr(n.value)
+        when vx.ty != TY_U32 || vy.ty != TY_U32 || vz.ty != TY_U32 || vseed.ty != TY_U32 {
+            self.fail_node(node, "hash3d expects u32 arguments")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        c1 := self.m.const_u32(374761393)
+        c2 := self.m.const_u32(668265263)
+        c3 := self.m.const_u32(2147483647)
+        px := self.m.mul(vx.id, c1)
+        py := self.m.mul(vy.id, c2)
+        pz := self.m.mul(vz.id, c3)
+        h0 := self.m.xor(vseed.id, px)
+        h1 := self.m.xor(h0, py)
+        h2 := self.m.xor(h1, pz)
+        return self.gen_hash_mix(h2)
     }
 
     fun builtin_value(mut self, which: u32, node: u64) -> Val {
@@ -1499,8 +1601,13 @@ extend Compiler {
             return
         }
         when kind == NAME_SHARED {
-            when elem != TY_U32 || value.ty != TY_U32 {
-                self.fail_node(node, "shared arrays hold u32 values")
+            when value.ty != elem {
+                self.fail_node(node, "the stored value does not match the element type of the shared array")
+                return
+            }
+            when elem == TY_F32 {
+                pointer := self.m.shared_element_f32(array, index.id)
+                self.m.store_f32(pointer, value.id)
                 return
             }
             pointer := self.m.shared_element(array, index.id)
@@ -1587,8 +1694,14 @@ extend Compiler {
 
     fun gen_shared(mut self, node: u64) {
         n := self.nodes[node]
-        when n.value as u32 != TY_U32 {
-            self.fail_node(node, "shared arrays hold u32 values")
+        ty := n.value as u32
+        when ty == TY_F32 {
+            variable := self.m.shared_f32(n.a as u32)
+            self.add_name(self.tok_text(n.token), NAME_SHARED, variable, TY_F32)
+            return
+        }
+        when ty != TY_U32 {
+            self.fail_node(node, "shared arrays hold u32 or f32 values")
             return
         }
         variable := self.m.shared_u32(n.a as u32)

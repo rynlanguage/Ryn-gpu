@@ -54,3 +54,20 @@ pub fun get64(base: u64, offset: u64) -> u64 {
 pub fun copy_bytes(destination: u64, source: u64, count: u64) {
     mem::copy(destination as *u8, source as *u8, count)
 }
+
+#[test]
+fun test_memory_alloc_put_get_copy() {
+    blk := alloc(32 as u64)
+    assert(blk != (0 as u64))
+    put8(blk, 0 as u64, 42 as u8)
+    put32(blk, 4 as u64, 305419896 as u32)
+    put64(blk, 8 as u64, 123456789012345 as u64)
+    assert(get8(blk, 0 as u64) == (42 as u8))
+    assert(get32(blk, 4 as u64) == (305419896 as u32))
+    assert(get64(blk, 8 as u64) == (123456789012345 as u64))
+    copy_bytes(blk + (16 as u64), blk, 16 as u64)
+    assert(get32(blk, 20 as u64) == (305419896 as u32))
+    zero(blk, 32 as u64)
+    assert(get64(blk, 8 as u64) == (0 as u64))
+    release(blk)
+}

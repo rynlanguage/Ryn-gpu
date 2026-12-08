@@ -14,8 +14,8 @@ The kernels are SPIR-V modules that Ryn code builds at run time.
 | 4. GPU memory management | basic: device-local buffers in a 64 MiB pool block, staging transfers, object counter. Not yet: suballocator with free lists, RAM/VRAM offloading, reusable staging |
 | 5. First compute kernel | done: kernels built by Ryn code run on the GTX 1650 |
 | 6. Sync and async execution | done for one queue: batches record copies and dispatches with barriers, submit returns at once, `wait`/`poll`. Not yet: semaphores, multi-queue |
-| 7. Ryn -> SPIR-V | done for a kernel subset: src/compiler.ryn compiles Ryn-syntax kernel sources (kernels/*.rk) to SPIR-V through the builder in src/spirv.ryn. Not yet: structs, vectors, atomics, f16/bf16, several kernels per file, a kernel cache |
-| 8. Tensor operations, optimisations | started: reduction and saxpy, both compiled from source. No matrix multiply, prefix sum, FP16/BF16, kernel fusion |
+| 7. Ryn -> SPIR-V | done for a kernel subset: src/compiler.ryn compiles Ryn-syntax kernel sources (kernels/*.rk) to SPIR-V through the builder in src/spirv.ryn, with `shared` workgroup arrays (`u32[N]` and `f32[N]`) and a SHA-256 kernel cache (`src/cache.ryn`). Not yet: structs, vectors, atomics, f16/bf16, several kernels per file |
+| 8. Tensor operations, optimisations | in progress: reduction (`u32` and `f32`), prefix sum (`prefix_sum.rk`), saxpy, and `f32` matrix multiply (`matmul.rk`), all compiled from source. Not yet: FP16/BF16, kernel fusion |
 | 9. Multi-GPU, other backends | not started |
 
 ## Kernel language (`kernels/*.rk`, compiled by `src/compiler.ryn`)
@@ -40,7 +40,7 @@ kernel reduce_sum64(input: u32[], output: u32[]) {
 ```
 
 - Statements: `name := e` (immutable, inferred), `name: T = e`, `mut name: T = e` (mutable, assigned with `=`, `+=`,
-  `-=`), `buf[i] = e`, `shared name: u32[N]`, `when c { } else { }` / `else when`, `while c { }`, `barrier()`.
+  `-=`), `buf[i] = e`, `shared name: u32[N]` / `shared name: f32[N]`, `when c { } else { }` / `else when`, `while c { }`, `barrier()`.
 - Expressions: `+ - * /` and `%` (u32; `/` and `%` are unsigned, `%` is not defined for f32), comparisons,
   `&& || !`, unary `-` on f32, `e as T` between u32 and f32, literals (`3` is u32, `2.5` is f32), and
   `global_id()`, `local_id()`, `group_id()` (u32), `len(buf)` (u32).
@@ -100,7 +100,8 @@ is safe.
   order the logical layout requires; types and constants are cached; blocks are explicit (`selection_merge`,
   `branch_if`, `loop_merge`, `label_id`).
 - `src/compiler.ryn` - the compiler from kernel source to SPIR-V (`compiler::compile(source) -> Compiled`).
-- `kernels/*.rk` - kernel sources: `add_one.rk`, `saxpy.rk`, `reduce_sum64.rk`.
+- `src/cache.ryn` - in-memory SHA-256 SPIR-V kernel cache (`KernelCache::compile_cached`).
+- `kernels/*.rk` - kernel sources: `add_one.rk`, `saxpy.rk`, `reduce_sum64.rk`, `reduce_f32.rk`, `prefix_sum.rk`, `matmul.rk`.
 - `src/kernels.ryn` - the same kernels written directly as builder calls (reference for the builder).
 - `examples/hello_gpu` - detect -> allocate -> upload -> run -> download -> verify -> release.
 - `tests/release_loop` - 40 rounds of open, upload, run, download and release.
@@ -112,6 +113,7 @@ is safe.
 - `tests/float_check` - f32 `saxpy`, exact equality.
 - `tests/compile_check` - compiles `kernels/*.rk` from source, runs them on the GPU (exact results), and checks
   that five bad sources are rejected with the right line.
+- `tests/tensor_check` - compiles and runs `prefix_sum.rk`, `reduce_f32.rk` (`shared f32`), and `matmul.rk` via `KernelCache`, verifying exact GPU output and cache hit/miss counts.
 - `tests/run_tests.ps1` - runs all programs plus a negative control and checks the leak report.
   `-Validation` also runs the programs under the Khronos validation layer and fails on any message.
 
