@@ -400,7 +400,13 @@ fun sub_from(state: u64, offset: u64, delta: u64) {
 // Opens the Vulkan loader, creates an instance and a device with the first discrete (or otherwise
 // first) physical device that has a compute queue. Check `ok()` on the result.
 pub fun open() -> Gpu {
-    library := load_library("vulkan-1.dll")
+    mut library := load_library("vulkan-1.dll")
+    when pointer_is_null(library) {
+        library = load_library("libvulkan.so.1")
+    }
+    when pointer_is_null(library) {
+        library = load_library("libvulkan.so")
+    }
     table := memory::alloc(TABLE_SLOTS * 8)
     state := memory::alloc(STATE_BYTES)
     // From here on `gpu` owns the library, table and state block, so every later return releases them.
@@ -421,7 +427,7 @@ pub fun open() -> Gpu {
         error: String(""),
     }
     when pointer_is_null(library) {
-        gpu.error = String("vulkan-1.dll is not available")
+        gpu.error = String("the Vulkan loader is not available (vulkan-1.dll / libvulkan.so.1)")
         return gpu
     }
     when table == 0 || state == 0 {
