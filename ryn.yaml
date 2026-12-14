@@ -1,5 +1,6 @@
 name: rgpu
-version: 0.2.4
+version: 0.3.0
 owner: v3nn7
-description: GPU compute framework for Ryn: Vulkan via the platform loader, SPIR-V kernels built at run time
+description: GPU compute framework for Ryn: Vulkan via the platform loader, SPIR-V kernels with atomics built at run time by a Ryn-to-SPIR-V compiler
 license: MPL-2.0
+keywords: [vulkan, gpu, compute, graphics, shaders, spir-v, gamedev, parallel]

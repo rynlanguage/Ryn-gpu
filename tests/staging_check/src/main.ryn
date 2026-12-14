@@ -1,0 +1,68 @@
+// Checks the reusable staging buffer: repeated uploads and downloads reuse one staging allocation (after the
+// first), growing it only when a larger transfer arrives. Prints one line per check and the number of failures;
+// a correct run also prints no "were not released" leak report when the device is released.
+
+use rgpu::vk
+use rgpu::memory
+
+const MAX: u64 = 1048576
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    mut failures: u64 = 0
+    buffer := gpu.buffer(MAX)
+    when !buffer.ok() {
+        print("buffer failed: {}", buffer.error.clone())
+        return 1
+    }
+    sizes: [u64; 6] = [4096, 4096, 16384, 8192, 1048576, 4096]
+    host := memory::alloc(MAX)
+    back := memory::alloc(MAX)
+    mut round: u64 = 0
+    while round < 6 {
+        size := sizes[round]
+        mut i: u64 = 0
+        while i < size {
+            memory::put8(host, i, ((i * 7 + round * 13) % 251) as u8)
+            i += 1
+        }
+        up := gpu.upload(buffer.handle, size, host)
+        when !up.is_empty() {
+            print("round {} upload failed: {}", round, up)
+            failures += 1
+        }
+        down := gpu.download(buffer.handle, size, back)
+        when !down.is_empty() {
+            print("round {} download failed: {}", round, down)
+            failures += 1
+        }
+        mut bad: u64 = 0
+        mut j: u64 = 0
+        while j < size {
+            when memory::get8(back, j) != memory::get8(host, j) {
+                bad += 1
+            }
+            j += 1
+        }
+        when bad == 0 {
+            print("round {} ({} bytes): ok", round, size)
+        } else {
+            print("round {} ({} bytes): FAIL bad={}", round, size, bad)
+            failures += 1
+        }
+        // One live buffer plus the one reusable staging buffer, from the first round on.
+        when gpu.outstanding() == 2 {
+            print("round {} outstanding is buffer + staging: ok", round)
+        } else {
+            print("round {} outstanding: FAIL outstanding={}", round, gpu.outstanding())
+            failures += 1
+        }
+        round += 1
+    }
+    print("failures={}", failures)
+    return failures as i32
+}

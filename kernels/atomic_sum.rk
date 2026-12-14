@@ -1,0 +1,6 @@
+kernel atomic_sum(input: u32[], output: u32[]) {
+    i := global_id()
+    when i < len(input) {
+        prev := atomic_add(output[0], input[i])
+    }
+}

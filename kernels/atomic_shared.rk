@@ -1,0 +1,16 @@
+kernel atomic_shared(input: u32[], output: u32[]) {
+    shared total: u32[1]
+    lane := local_id()
+    when lane == 0 {
+        total[0] = 0
+    }
+    barrier()
+    i := global_id()
+    when i < len(input) {
+        prev := atomic_add(total[0], input[i])
+    }
+    barrier()
+    when lane == 0 {
+        output[group_id()] = total[0]
+    }
+}

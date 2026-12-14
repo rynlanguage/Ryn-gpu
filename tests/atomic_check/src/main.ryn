@@ -1,0 +1,136 @@
+// Checks u32 atomics in the kernel compiler and SPIR-V builder: a Device-scope atomic_add into a storage
+// buffer sums all inputs into output[0]; a Workgroup-scope atomic_add into a shared array sums each
+// workgroup's slice. Results are exact. An atomic_add on an f32 buffer must be rejected.
+
+use rgpu::vk
+use rgpu::compiler
+use rgpu::memory
+use std::fs
+
+const COUNT: u64 = 1000
+const GROUPS: u64 = 16
+const IN_BYTES: u64 = 4000
+const OUT_BYTES: u64 = 64
+
+fun fill_input(host: u64) {
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, (i + 1) as u32)
+        i += 1
+    }
+}
+
+fun zero_out(host: u64) {
+    mut i: u64 = 0
+    while i < OUT_BYTES / 4 {
+        memory::put32(host, i * 4, 0)
+        i += 1
+    }
+}
+
+fun sum_check() -> u64 {
+    gpu := vk::open()
+    compiled := compiler::compile(fs::read_file("../../kernels/atomic_sum.rk"))
+    when !compiled.error.is_empty() {
+        print("atomic_sum.rk: {}", compiled.error.clone())
+        return 1
+    }
+    input := gpu.buffer(IN_BYTES)
+    output := gpu.buffer(OUT_BYTES)
+    host := memory::alloc(IN_BYTES)
+    fill_input(host)
+    upload_error := gpu.upload(input.handle, IN_BYTES, host)
+    zero_out(host)
+    zero_error := gpu.upload(output.handle, OUT_BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(IN_BYTES)
+    sizes.push(OUT_BYTES)
+    run_error := kernel.run_all(handles, sizes, GROUPS)
+    download_error := gpu.download(output.handle, OUT_BYTES, host)
+    mut bad: u64 = 0
+    when !upload_error.is_empty() || !zero_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("atomic_sum run errors: [{}] [{}] [{}] [{}]", upload_error, zero_error, run_error, download_error)
+        bad += 1
+    }
+    when memory::get32(host, 0) != 500500 {
+        print("atomic_sum total: FAIL got={}", memory::get32(host, 0))
+        bad += 1
+    }
+    memory::release(host)
+    return bad
+}
+
+fun shared_check() -> u64 {
+    gpu := vk::open()
+    compiled := compiler::compile(fs::read_file("../../kernels/atomic_shared.rk"))
+    when !compiled.error.is_empty() {
+        print("atomic_shared.rk: {}", compiled.error.clone())
+        return 1
+    }
+    input := gpu.buffer(IN_BYTES)
+    output := gpu.buffer(OUT_BYTES)
+    host := memory::alloc(IN_BYTES)
+    fill_input(host)
+    upload_error := gpu.upload(input.handle, IN_BYTES, host)
+    zero_out(host)
+    zero_error := gpu.upload(output.handle, OUT_BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(IN_BYTES)
+    sizes.push(OUT_BYTES)
+    run_error := kernel.run_all(handles, sizes, GROUPS)
+    download_error := gpu.download(output.handle, OUT_BYTES, host)
+    mut bad: u64 = 0
+    when !upload_error.is_empty() || !zero_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("atomic_shared run errors: [{}] [{}] [{}] [{}]", upload_error, zero_error, run_error, download_error)
+        bad += 1
+    }
+    mut g: u64 = 0
+    while g < GROUPS {
+        mut expected: u64 = 0
+        mut i: u64 = g * 64
+        mut end := i + 64
+        when end > COUNT {
+            end = COUNT
+        }
+        while i < end {
+            expected += i + 1
+            i += 1
+        }
+        when memory::get32(host, g * 4) as u64 != expected {
+            print("atomic_shared group {}: FAIL got={} expected={}", g, memory::get32(host, g * 4), expected)
+            bad += 1
+        }
+        g += 1
+    }
+    memory::release(host)
+    return bad
+}
+
+fun main() -> i32 {
+    mut failures: u64 = 0
+    failures += sum_check()
+    when failures == 0 {
+        print("atomic_sum (Device scope): ok")
+    }
+    failures += shared_check()
+    when failures == 0 {
+        print("atomic_shared (Workgroup scope): ok")
+    }
+    bad := compiler::compile(String("kernel k(x: f32[]) {\n    prev := atomic_add(x[0], 1.0)\n}\n"))
+    when bad.error.is_empty() {
+        print("atomic_add on f32 rejected: FAIL")
+        failures += 1
+    } else {
+        print("atomic_add on f32 rejected: ok ({})", bad.error.clone())
+    }
+    print("failures={}", failures)
+    return failures as i32
+}

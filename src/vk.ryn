@@ -100,7 +100,7 @@ const USAGE_STORAGE: u32 = 35
 const USAGE_TRANSFER: u32 = 3
 
 // Offsets of the words of the state block (calloc'd, shared by the Gpu and everything it creates).
-const STATE_BYTES: u64 = 64
+const STATE_BYTES: u64 = 128
 const ST_POOL_BLOCK: u64 = 0
 const ST_POOL_CAPACITY: u64 = 8
 const ST_POOL_USED: u64 = 16
@@ -109,6 +109,11 @@ const ST_POOL_TYPE: u64 = 32
 const ST_OUTSTANDING: u64 = 40
 const ST_POOL_FREE_HEAD: u64 = 48
 const ST_POOL_BUMP: u64 = 56
+// The reusable staging buffer for uploads and downloads: handle, memory, mapped data and capacity.
+const ST_STAGE_HANDLE: u64 = 64
+const ST_STAGE_MEMORY: u64 = 72
+const ST_STAGE_DATA: u64 = 80
+const ST_STAGE_SIZE: u64 = 88
 
 // Descriptor sets a batch can hold (one per dispatch recorded into it).
 const BATCH_SETS: u32 = 256
@@ -736,10 +741,31 @@ fun pool_alloc_sub(state: u64, needed: u64, alignment: u64, capacity: u64) -> Op
     return Option::None
 }
 
+// Destroys the reusable staging buffer held in the state block, if any (uploads and downloads share it).
+fun destroy_staging(table: u64, device: u64, state: u64) {
+    handle := memory::get64(state, ST_STAGE_HANDLE)
+    when handle == 0 {
+        return
+    }
+    when memory::get64(state, ST_STAGE_DATA) != 0 {
+        unmap := fn_at(table, S_UNMAP_MEMORY) as Fn2
+        unmap(device, memory::get64(state, ST_STAGE_MEMORY))
+    }
+    destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+    sub_from(state, ST_OUTSTANDING, 1)
+    free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+    free_memory(device, memory::get64(state, ST_STAGE_MEMORY), 0)
+    memory::put64(state, ST_STAGE_HANDLE, 0)
+    memory::put64(state, ST_STAGE_MEMORY, 0)
+    memory::put64(state, ST_STAGE_DATA, 0)
+    memory::put64(state, ST_STAGE_SIZE, 0)
+}
+
 fun release_gpu(gpu: Gpu) {
     table := gpu.table as u64
     state := gpu.state as u64
     when gpu.device != 0 {
+        destroy_staging(table, gpu.device, state)
         leaked := memory::get64(state, ST_OUTSTANDING)
         when leaked != 0 {
             echo "rgpu: {leaked} GPU object(s) were not released before the device"
@@ -1115,26 +1141,118 @@ extend Gpu {
     }
 
     // Copies `size` bytes from host memory at `data` into the buffer `target`, through a staging buffer.
-    pub fun upload(self, target: u64, size: u64, data: u64) -> String {
-        staging := self.make(size, USAGE_TRANSFER, HOST_VISIBLE)
-        when !staging.ok() {
-            return staging.error.clone()
+    // Ensures the reusable staging buffer holds at least `size` bytes: created on first use, grown (doubled) when a
+    // larger transfer arrives, and destroyed with the device. Returns "" on success, else the error.
+    fun ensure_staging(self, size: u64) -> String {
+        when !self.ok() {
+            return String("the gpu is not open")
         }
-        memory::copy_bytes(staging.data as u64, data, size)
-        return self.copy(staging.handle, target, size)
+        state := self.state as u64
+        current := memory::get64(state, ST_STAGE_SIZE)
+        when size <= current {
+            return String("")
+        }
+        table := self.table as u64
+        device := self.device
+        destroy_staging(table, device, state)
+        mut grown := size
+        when current > 0 && current * 2 > grown {
+            grown = current * 2
+        }
+        mut arena := arena::Arena::with_capacity(2048)
+        info := arena.alloc_bytes(56, 8) as u64
+        memory::zero(info, 56)
+        memory::put32(info, 0, 12)
+        memory::put64(info, 24, grown)
+        memory::put32(info, 32, USAGE_TRANSFER)
+        out := arena.alloc_bytes(8, 8) as u64
+        create := fn_at(table, S_CREATE_BUFFER) as Fn4
+        err := vk_error(create(device, info, 0, out), "vkCreateBuffer")
+        when !err.is_empty() {
+            return err
+        }
+        handle := memory::get64(out, 0)
+        add_to(state, ST_OUTSTANDING, 1)
+        reqs := arena.alloc_bytes(24, 8) as u64
+        get_reqs := fn_at(table, S_GET_BUFFER_REQS) as Fn3
+        get_reqs(device, handle, reqs)
+        needed := memory::get64(reqs, 0)
+        bits := memory::get32(reqs, 16) as u64
+        index := memory_type(self.memory as u64, bits, HOST_VISIBLE | HOST_COHERENT)
+        when index == NO_INDEX {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(state, ST_OUTSTANDING, 1)
+            return String("no host-visible memory type for the staging buffer")
+        }
+        alloc_info := arena.alloc_bytes(32, 8) as u64
+        memory::zero(alloc_info, 32)
+        memory::put32(alloc_info, 0, 5)
+        memory::put64(alloc_info, 16, needed)
+        memory::put32(alloc_info, 24, index)
+        memory_out := arena.alloc_bytes(8, 8) as u64
+        allocate := fn_at(table, S_ALLOCATE_MEMORY) as Fn4
+        err2 := vk_error(allocate(device, alloc_info, 0, memory_out), "vkAllocateMemory")
+        when !err2.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(state, ST_OUTSTANDING, 1)
+            return err2
+        }
+        mem := memory::get64(memory_out, 0)
+        bind := fn_at(table, S_BIND_BUFFER_MEMORY) as Fn4
+        err3 := vk_error(bind(device, handle, mem, 0), "vkBindBufferMemory")
+        when !err3.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(state, ST_OUTSTANDING, 1)
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, mem, 0)
+            return err3
+        }
+        data_out := arena.alloc_bytes(8, 8) as u64
+        map := fn_at(table, S_MAP_MEMORY) as Fn6
+        err4 := vk_error(map(device, mem, 0, grown, 0, data_out), "vkMapMemory")
+        when !err4.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(state, ST_OUTSTANDING, 1)
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, mem, 0)
+            return err4
+        }
+        memory::put64(state, ST_STAGE_HANDLE, handle)
+        memory::put64(state, ST_STAGE_MEMORY, mem)
+        memory::put64(state, ST_STAGE_DATA, memory::get64(data_out, 0))
+        memory::put64(state, ST_STAGE_SIZE, grown)
+        return String("")
     }
 
-    // Copies `size` bytes from the buffer `source` into host memory at `data`, through a staging buffer.
-    pub fun download(self, source: u64, size: u64, data: u64) -> String {
-        staging := self.make(size, USAGE_TRANSFER, HOST_VISIBLE)
-        when !staging.ok() {
-            return staging.error.clone()
+    pub fun upload(self, target: u64, size: u64, data: u64) -> String {
+        when size == 0 {
+            return String("")
         }
-        failure := self.copy(source, staging.handle, size)
+        failure := self.ensure_staging(size)
         when !failure.is_empty() {
             return failure
         }
-        memory::copy_bytes(data, staging.data as u64, size)
+        state := self.state as u64
+        memory::copy_bytes(memory::get64(state, ST_STAGE_DATA), data, size)
+        return self.copy(memory::get64(state, ST_STAGE_HANDLE), target, size)
+    }
+
+    // Copies `size` bytes from the buffer `source` into host memory at `data`, through the reusable staging buffer.
+    pub fun download(self, source: u64, size: u64, data: u64) -> String {
+        when size == 0 {
+            return String("")
+        }
+        failure := self.ensure_staging(size)
+        when !failure.is_empty() {
+            return failure
+        }
+        state := self.state as u64
+        staging := memory::get64(state, ST_STAGE_HANDLE)
+        failure2 := self.copy(source, staging, size)
+        when !failure2.is_empty() {
+            return failure2
+        }
+        memory::copy_bytes(data, memory::get64(state, ST_STAGE_DATA), size)
         return String("")
     }
 
