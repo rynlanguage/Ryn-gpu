@@ -1,0 +1,112 @@
+// Checks batch host transfers and large batches: one submission moves host -> device (copy_from_host),
+// dispatches twice and moves device -> host staging (copy_to_host), all verified from the staging mapping;
+// a second batch records 300 dispatches in one submission (past the old 256-set limit).
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    mut failures: u64 = 0
+    work := gpu.buffer(BYTES)
+    when !work.ok() {
+        print("buffer failed: {}", work.error.clone())
+        return 1
+    }
+    kernel := gpu.compute_words(kernels::add_one(), 1)
+    when !kernel.ok() {
+        print("pipeline failed: {}", kernel.error.clone())
+        return 1
+    }
+    plan := kernel.plan()
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+
+    mut batch := gpu.batch()
+    e1 := batch.copy_from_host(work.handle, BYTES, host)
+    e2 := batch.dispatch(plan, work.handle, BYTES, GROUPS)
+    e3 := batch.dispatch(plan, work.handle, BYTES, GROUPS)
+    e4 := batch.copy_to_host(work.handle, BYTES)
+    e5 := batch.submit()
+    e6 := batch.wait()
+    when !e1.is_empty() || !e2.is_empty() || !e3.is_empty() || !e4.is_empty() || !e5.is_empty() || !e6.is_empty() {
+        print("transfer batch failed: [{}] [{}] [{}] [{}] [{}] [{}]", e1, e2, e3, e4, e5, e6)
+        failures += 1
+    }
+    staged := batch.staging_data()
+    mut bad: u64 = 0
+    mut j: u64 = 0
+    while j < COUNT {
+        when memory::get32(staged as u64, j * 4) != 4 * (j as u32) + 3 {
+            bad += 1
+        }
+        j += 1
+    }
+    when bad == 0 {
+        print("batch host transfers (4x+3 via staging): ok")
+    } else {
+        print("batch host transfers: FAIL mismatches={}", bad)
+        failures += 1
+    }
+
+    // 300 dispatches in one batch over the same buffer (values wrap in u32).
+    mut big := gpu.batch()
+    mut d: u64 = 0
+    mut rec_error := String("")
+    while d < 300 {
+        rec_error = big.dispatch(plan, work.handle, BYTES, GROUPS)
+        when !rec_error.is_empty() {
+            break
+        }
+        d += 1
+    }
+    when !rec_error.is_empty() || d < 300 {
+        print("300-dispatch recording failed at {}: {}", d, rec_error)
+        failures += 1
+    }
+    big_submit := big.submit()
+    big_wait := big.wait()
+    down := gpu.download(work.handle, BYTES, host)
+    when !big_submit.is_empty() || !big_wait.is_empty() || !down.is_empty() {
+        print("300-dispatch batch failed: [{}] [{}] [{}]", big_submit, big_wait, down)
+        failures += 1
+    }
+    mut expected: [u32; 3] = [0, 0, 0]
+    _ := expected
+    mut bad2: u64 = 0
+    mut k: u64 = 0
+    while k < COUNT {
+        mut v := 4 * (k as u32) + 3
+        mut r: u64 = 0
+        while r < 300 {
+            v = 2 * v + 1
+            r += 1
+        }
+        when memory::get32(host, k * 4) != v {
+            bad2 += 1
+        }
+        k += 1
+    }
+    when bad2 == 0 {
+        print("300 dispatches in one batch: ok")
+    } else {
+        print("300 dispatches in one batch: FAIL mismatches={}", bad2)
+        failures += 1
+    }
+
+    print("failures={}", failures)
+    return failures as i32
+}

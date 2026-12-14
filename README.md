@@ -10,10 +10,10 @@ The kernels are SPIR-V modules that Ryn code builds at run time.
 | --- | --- |
 | 1. Analysis of the Ryn compiler and its FFI | done, see "Compiler findings" |
 | 2. Modular architecture | `src/memory.ryn` (raw memory), `src/vk.ryn` (Vulkan backend), `src/spirv.ryn` (SPIR-V builder), `src/kernels.ryn` (kernels in Ryn) |
-| 3. Working Vulkan Compute backend | done: detect device, buffer, compute pipeline, dispatch, wait |
+| 3. Working Vulkan Compute backend | done: detect device, buffer, compute pipeline (through a per-device `VkPipelineCache`, so repeated creation of the same pipeline is cheap in the driver), dispatch, wait |
 | 4. GPU memory management | done: device-local buffers in a 64 MiB pool block with a free-list suballocator (split and coalesce), one reusable staging buffer for uploads/downloads (grown on demand), object counter. Not yet: RAM/VRAM offloading |
 | 5. First compute kernel | done: kernels built by Ryn code run on the GTX 1650 |
-| 6. Sync and async execution | done for one queue: batches record copies and dispatches with barriers, submit returns at once, `wait`/`poll`; binary semaphores order batches against each other (`wait_on`/`signal_on`), and a waited batch can be reset and reused. Not yet: multi-queue |
+| 6. Sync and async execution | done for one queue: batches record copies and dispatches with barriers, submit returns at once, `wait`/`poll`; binary semaphores order batches against each other (`wait_on`/`signal_on`), a waited batch can be reset and reused, and host transfers record into batches (`copy_from_host`/`copy_to_host` through the batch's own staging buffer) so one submission moves data and runs work. Not yet: multi-queue |
 | 7. Ryn -> SPIR-V | done for a kernel subset: src/compiler.ryn compiles Ryn-syntax kernel sources (kernels/*.rk) to SPIR-V through the builder in src/spirv.ryn, with `shared` workgroup arrays (`u32[N]` and `f32[N]`), u32 atomics (`atomic_add/sub/min/max/xchg/and/or/xor`, Device scope for storage buffers, Workgroup for shared arrays), a configurable workgroup size (`compile_with_local_size`, default 64) and a SHA-256 kernel cache (`src/cache.ryn`). Not yet: structs, vectors, f16/bf16, several kernels per file |
 | 8. Tensor operations, optimisations | in progress: reduction (`u32` and `f32`), prefix sum (`prefix_sum.rk`), saxpy, and `f32` matrix multiply (`matmul.rk`), all compiled from source. Not yet: FP16/BF16, kernel fusion |
 | 9. Multi-GPU, other backends | not started |
@@ -117,6 +117,7 @@ is safe.
 - `tests/staging_check` - repeated uploads/downloads of growing sizes reuse one staging buffer (the object counter stays at buffer + staging), contents exact.
 - `tests/atomic_check` - Device-scope `atomic_add` sums 1000 values into one output; Workgroup-scope adds give exact per-group sums; an f32 atomic is rejected.
 - `tests/semaphore_check` - two batches chained by a binary semaphore (4x+3), reset-before-finish refused, and a waited batch reset and reused (16x+15).
+- `tests/transfer_check` - one submission moves host->device, dispatches twice and device->host through the batch staging buffer; 300 dispatches recorded in a single batch.
 - `tests/run_tests.ps1` - runs all programs plus a negative control and checks the leak report.
   `-Validation` also runs the programs under the Khronos validation layer and fails on any message.
 
@@ -154,7 +155,7 @@ needed for `spirv-dis` / `spirv-val` when inspecting modules by hand.
   shared arrays and u32 atomics. No structs, vectors, f16/bf16, function calls or user functions.
 - Pipelines are built per `compute_words` call; `KernelCache` caches compiled SPIR-V modules by source hash,
   not pipelines.
-- A batch holds at most 256 dispatches of up to 8 bindings each; after `wait` it can be `reset` and reused.
+- A batch holds at most 1024 dispatches of up to 8 bindings each; after `wait` it can be `reset` and reused.
 - Batches on the same queue execute in submission order; use a semaphore (`wait_on`/`signal_on`) when a later batch must not start before an earlier one's writes are visible without a host wait in between.
 - The validation runs depend on `DISABLE_LAYER_NV_OPTIMUS_1=1` on this machine (the NVIDIA Optimus layer
   crashes the instance otherwise; the Khronos layer itself is fine).

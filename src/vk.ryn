@@ -23,7 +23,7 @@ use std::cstring
 use rgpu::memory
 
 // Dispatch table slots (one 8-byte function pointer each).
-const TABLE_SLOTS: u64 = 50
+const TABLE_SLOTS: u64 = 52
 const S_DESTROY_INSTANCE: u64 = 0
 const S_ENUM_PHYSICAL: u64 = 1
 const S_GET_PHYS_PROPS: u64 = 2
@@ -74,6 +74,8 @@ const S_ANTI_LAG_UPDATE_AMD: u64 = 46
 const S_CREATE_SEMAPHORE: u64 = 47
 const S_DESTROY_SEMAPHORE: u64 = 48
 const S_RESET_DESC_POOL: u64 = 49
+const S_CREATE_PIPELINE_CACHE: u64 = 50
+const S_DESTROY_PIPELINE_CACHE: u64 = 51
 
 // Signatures. Every argument is passed as a 64-bit integer or pointer, which is how the
 // System V and Win64 conventions pass 32-bit Vulkan arguments too.
@@ -117,9 +119,10 @@ const ST_STAGE_HANDLE: u64 = 64
 const ST_STAGE_MEMORY: u64 = 72
 const ST_STAGE_DATA: u64 = 80
 const ST_STAGE_SIZE: u64 = 88
+const ST_PIPE_CACHE: u64 = 96
 
 // Descriptor sets a batch can hold (one per dispatch recorded into it).
-const BATCH_SETS: u32 = 256
+const BATCH_SETS: u32 = 1024
 
 // Most storage buffers one kernel can bind.
 const MAX_BINDINGS: u32 = 8
@@ -220,6 +223,12 @@ pub struct Batch {
     pub waits_len: u64,
     pub signals_raw: *u8,
     pub signals_len: u64,
+    // The batch's own staging buffer for host transfers (see copy_from_host/copy_to_host), created lazily.
+    pub stage_handle: u64,
+    pub stage_memory: u64,
+    pub stage_data: *u8,
+    pub stage_size: u64,
+    pub mem_props: *u8,
     pub error: String,
 }
 
@@ -368,6 +377,8 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     all = load_slot(table, S_CREATE_SEMAPHORE, get, instance, "vkCreateSemaphore") && all
     all = load_slot(table, S_DESTROY_SEMAPHORE, get, instance, "vkDestroySemaphore") && all
     all = load_slot(table, S_RESET_DESC_POOL, get, instance, "vkResetDescriptorPool") && all
+    all = load_slot(table, S_CREATE_PIPELINE_CACHE, get, instance, "vkCreatePipelineCache") && all
+    all = load_slot(table, S_DESTROY_PIPELINE_CACHE, get, instance, "vkDestroyPipelineCache") && all
     _ := load_slot(table, S_ENUM_DEVICE_EXTS, get, instance, "vkEnumerateDeviceExtensionProperties")
     _ := load_slot(table, S_GET_DEVICE_PROC, get, instance, "vkGetDeviceProcAddr")
     return all
@@ -819,6 +830,10 @@ fun release_gpu(gpu: Gpu) {
             free_memory(gpu.device, block, 0)
         }
         pool_free_clear(state)
+        pipe_cache := memory::get64(state, ST_PIPE_CACHE)
+        when pipe_cache != 0 {
+            destroy_handle(table, S_DESTROY_PIPELINE_CACHE, gpu.device, pipe_cache)
+        }
         destroy_device := fn_at(table, S_DESTROY_DEVICE) as Fn2
         destroy_device(gpu.device, 0)
     }
@@ -1091,6 +1106,35 @@ extend Gpu {
         return b
     }
 
+    // The device's pipeline cache, created on first use and kept in the state block: handing it to
+    // vkCreateComputePipelines makes repeated creation of the same pipeline (the same SPIR-V and layout) cheap
+    // in the driver instead of recompiling it every time. 0 when creation is unavailable (callers pass it as the
+    // cache argument either way, which Vulkan treats as no cache).
+    fun pipeline_cache(self) -> u64 {
+        state := self.state as u64
+        cached := memory::get64(state, ST_PIPE_CACHE)
+        when cached != 0 {
+            return cached
+        }
+        when pointer_is_null(self.table) || self.device == 0 {
+            return 0
+        }
+        table := self.table as u64
+        mut arena := arena::Arena::with_capacity(256)
+        info := arena.alloc_bytes(40, 8) as u64
+        memory::zero(info, 40)
+        memory::put32(info, 0, 17)
+        out := arena.alloc_bytes(8, 8) as u64
+        create := fn_at(table, S_CREATE_PIPELINE_CACHE) as Fn4
+        err := vk_error(create(self.device, info, 0, out), "vkCreatePipelineCache")
+        when !err.is_empty() {
+            return 0
+        }
+        handle := memory::get64(out, 0)
+        memory::put64(state, ST_PIPE_CACHE, handle)
+        return handle
+    }
+
     // A binary semaphore for ordering submissions against each other (see `Batch::wait_on`/`signal_on`); pass
     // `sem.handle` to those. Destroyed when it goes out of scope.
     pub fun semaphore(self) -> Semaphore {
@@ -1108,8 +1152,8 @@ extend Gpu {
             return sem
         }
         mut arena := arena::Arena::with_capacity(256)
-        info := arena.alloc_bytes(16, 8) as u64
-        memory::zero(info, 16)
+        info := arena.alloc_bytes(24, 8) as u64
+        memory::zero(info, 24)
         memory::put32(info, 0, 5)
         out := arena.alloc_bytes(8, 8) as u64
         create := fn_at(table, S_CREATE_SEMAPHORE) as Fn4
@@ -1143,6 +1187,11 @@ extend Gpu {
             waits_len: 0,
             signals_raw: 0 as *u8,
             signals_len: 0,
+            stage_handle: 0,
+            stage_memory: 0,
+            stage_data: 0 as *u8,
+            stage_size: 0,
+            mem_props: self.memory,
             error: String(""),
         }
         when !self.ok() {
@@ -1480,7 +1529,7 @@ extend Gpu {
         memory::put64(compute_info, 56, entry.as_ptr() as u64)
         memory::put64(compute_info, 72, c.pipeline_layout)
         create_pipelines := fn_at(table, S_CREATE_COMPUTE_PIPELINES) as Fn6
-        c.error = vk_error(create_pipelines(device, 0, 1, compute_info, 0, out), "vkCreateComputePipelines")
+        c.error = vk_error(create_pipelines(device, self.pipeline_cache(), 1, compute_info, 0, out), "vkCreateComputePipelines")
         when !c.error.is_empty() {
             return c
         }
@@ -1627,6 +1676,16 @@ fun wait_fence(table: u64, device: u64, fence: u64, timeout: u64) -> i32 {
 fun release_batch(b: Batch) {
     table := b.table as u64
     device := b.device
+    when b.stage_handle != 0 {
+        when !pointer_is_null(b.stage_data) {
+            unmap := fn_at(table, S_UNMAP_MEMORY) as Fn2
+            unmap(device, b.stage_memory)
+        }
+        destroy_handle(table, S_DESTROY_BUFFER, device, b.stage_handle)
+        sub_from(b.state as u64, ST_OUTSTANDING, 1)
+        free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+        free_memory(device, b.stage_memory, 0)
+    }
     when !pointer_is_null(b.waits_raw) {
         memory::release(b.waits_raw as u64)
     }
@@ -1903,6 +1962,127 @@ extend Batch {
     }
 
     // Ends the command buffer and submits it to the queue. Returns at once.
+    // Ensures this batch's staging buffer holds at least `size` bytes (created on first use, grown x2 after).
+    fun ensure_stage(mut self, size: u64) -> String {
+        when size <= self.stage_size {
+            return String("")
+        }
+        table := self.table as u64
+        device := self.device
+        prev_size := self.stage_size
+        when self.stage_handle != 0 {
+            when !pointer_is_null(self.stage_data) {
+                unmap := fn_at(table, S_UNMAP_MEMORY) as Fn2
+                unmap(device, self.stage_memory)
+            }
+            destroy_handle(table, S_DESTROY_BUFFER, device, self.stage_handle)
+            sub_from(self.state as u64, ST_OUTSTANDING, 1)
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, self.stage_memory, 0)
+            self.stage_handle = 0
+            self.stage_memory = 0
+            self.stage_data = 0 as *u8
+            self.stage_size = 0
+        }
+        mut grown := size
+        when prev_size > 0 && prev_size * 2 > grown {
+            grown = prev_size * 2
+        }
+        mut arena := arena::Arena::with_capacity(2048)
+        info := arena.alloc_bytes(56, 8) as u64
+        memory::zero(info, 56)
+        memory::put32(info, 0, 12)
+        memory::put64(info, 24, grown)
+        memory::put32(info, 32, USAGE_TRANSFER)
+        out := arena.alloc_bytes(8, 8) as u64
+        create := fn_at(table, S_CREATE_BUFFER) as Fn4
+        mut err := vk_error(create(device, info, 0, out), "vkCreateBuffer")
+        when !err.is_empty() {
+            return err
+        }
+        handle := memory::get64(out, 0)
+        add_to(self.state as u64, ST_OUTSTANDING, 1)
+        reqs := arena.alloc_bytes(24, 8) as u64
+        get_reqs := fn_at(table, S_GET_BUFFER_REQS) as Fn3
+        get_reqs(device, handle, reqs)
+        needed := memory::get64(reqs, 0)
+        bits := memory::get32(reqs, 16) as u64
+        index := memory_type(self.mem_props as u64, bits, HOST_VISIBLE | HOST_COHERENT)
+        when index == NO_INDEX {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(self.state as u64, ST_OUTSTANDING, 1)
+            return String("no host-visible memory type for the staging buffer")
+        }
+        alloc_info := arena.alloc_bytes(32, 8) as u64
+        memory::zero(alloc_info, 32)
+        memory::put32(alloc_info, 0, 5)
+        memory::put64(alloc_info, 16, needed)
+        memory::put32(alloc_info, 24, index)
+        memory_out := arena.alloc_bytes(8, 8) as u64
+        allocate := fn_at(table, S_ALLOCATE_MEMORY) as Fn4
+        err = vk_error(allocate(device, alloc_info, 0, memory_out), "vkAllocateMemory")
+        when !err.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(self.state as u64, ST_OUTSTANDING, 1)
+            return err
+        }
+        mem := memory::get64(memory_out, 0)
+        bind := fn_at(table, S_BIND_BUFFER_MEMORY) as Fn4
+        err = vk_error(bind(device, handle, mem, 0), "vkBindBufferMemory")
+        when !err.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(self.state as u64, ST_OUTSTANDING, 1)
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, mem, 0)
+            return err
+        }
+        data_out := arena.alloc_bytes(8, 8) as u64
+        map := fn_at(table, S_MAP_MEMORY) as Fn6
+        err = vk_error(map(device, mem, 0, grown, 0, data_out), "vkMapMemory")
+        when !err.is_empty() {
+            destroy_handle(table, S_DESTROY_BUFFER, device, handle)
+            sub_from(self.state as u64, ST_OUTSTANDING, 1)
+            free_memory := fn_at(table, S_FREE_MEMORY) as Fn3
+            free_memory(device, mem, 0)
+            return err
+        }
+        self.stage_handle = handle
+        self.stage_memory = mem
+        self.stage_data = memory::get64(data_out, 0) as *u8
+        self.stage_size = grown
+        return String("")
+    }
+
+    // Copies `size` bytes from host memory at `data` into `target` as part of this batch, through the batch's
+    // staging buffer: one submission moves the data and runs the recorded work, with no per-call waits.
+    pub fun copy_from_host(mut self, target: u64, size: u64, data: u64) -> String {
+        when size == 0 {
+            return String("")
+        }
+        err := self.ensure_stage(size)
+        when !err.is_empty() {
+            return err
+        }
+        memory::copy_bytes(self.stage_data as u64, data, size)
+        return self.copy(self.stage_handle, target, size)
+    }
+
+    // Records a transfer of `size` bytes from `source` into the batch's staging buffer; after `wait`, the
+    // bytes are at `staging_data()` (valid until the batch is reset or released).
+    pub fun copy_to_host(mut self, source: u64, size: u64) -> String {
+        when size == 0 {
+            return String("")
+        }
+        err := self.ensure_stage(size)
+        when !err.is_empty() {
+            return err
+        }
+        return self.copy(source, self.stage_handle, size)
+    }
+
+    // The mapped staging buffer a `copy_to_host` recorded into (null until one is recorded).
+    pub fun staging_data(self) -> *u8 => self.stage_data
+
     // Waits on a binary semaphore at submit (compute stage): an earlier submission must signal it, and the
     // wait consumes the signal. Several waits and signals may be recorded per batch.
     pub fun wait_on(mut self, sem: u64) -> String {
