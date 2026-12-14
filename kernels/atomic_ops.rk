@@ -1,0 +1,10 @@
+kernel atomic_ops(input: u32[], output: u32[]) {
+    i := global_id()
+    when i < len(input) {
+        a := atomic_min(output[0], input[i])
+        b := atomic_max(output[1], input[i])
+        c := atomic_and(output[2], input[i])
+        d := atomic_or(output[3], input[i])
+        e := atomic_sub(output[4], input[i])
+    }
+}

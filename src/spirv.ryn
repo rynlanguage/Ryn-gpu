@@ -31,7 +31,14 @@ const OP_CONSTANT: u32 = 43
 const OP_FUNCTION: u32 = 54
 const OP_FUNCTION_END: u32 = 56
 const OP_VARIABLE: u32 = 59
+const OP_ATOMIC_XCHG: u32 = 229
 const OP_ATOMIC_IADD: u32 = 234
+const OP_ATOMIC_ISUB: u32 = 235
+const OP_ATOMIC_UMIN: u32 = 237
+const OP_ATOMIC_UMAX: u32 = 239
+const OP_ATOMIC_AND: u32 = 240
+const OP_ATOMIC_OR: u32 = 241
+const OP_ATOMIC_XOR: u32 = 242
 const OP_LOAD: u32 = 61
 const OP_STORE: u32 = 62
 const OP_ACCESS_CHAIN: u32 = 65
@@ -595,9 +602,9 @@ extend Module {
         self.add_function(instr(OP_STORE, ops2(pointer, value)))
     }
 
-    // `atomic_add(pointer, scope, value)`: OpAtomicIAdd on the u32 at `pointer` (scope 1 = Device for a storage
-    // buffer, 2 = Workgroup for a shared variable), semantics None. Returns the previous value.
-    pub fun atomic_add(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+    // An atomic read-modify-write on the u32 at `pointer` (scope 1 = Device for a storage buffer, 2 =
+    // Workgroup for a shared variable), semantics None. Returns the previous value.
+    fun atomic_op(mut self, opcode: u32, pointer: u32, scope: u32, value: u32) -> u32 {
         t := self.u32_type()
         id := self.new_id()
         scope_id := self.const_u32(scope)
@@ -609,8 +616,40 @@ extend Module {
         operands.push(scope_id)
         operands.push(semantics)
         operands.push(value)
-        self.add_function(instr(OP_ATOMIC_IADD, operands))
+        self.add_function(instr(opcode, operands))
         return id
+    }
+
+    pub fun atomic_add(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_IADD, pointer, scope, value)
+    }
+
+    pub fun atomic_sub(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_ISUB, pointer, scope, value)
+    }
+
+    pub fun atomic_min(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_UMIN, pointer, scope, value)
+    }
+
+    pub fun atomic_max(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_UMAX, pointer, scope, value)
+    }
+
+    pub fun atomic_and(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_AND, pointer, scope, value)
+    }
+
+    pub fun atomic_or(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_OR, pointer, scope, value)
+    }
+
+    pub fun atomic_xor(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_XOR, pointer, scope, value)
+    }
+
+    pub fun atomic_xchg(mut self, pointer: u32, scope: u32, value: u32) -> u32 {
+        return self.atomic_op(OP_ATOMIC_XCHG, pointer, scope, value)
     }
 
     // A pointer to element `index` of the buffer variable `buffer` (the struct member 0 is the array).

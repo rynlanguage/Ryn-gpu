@@ -1,0 +1,128 @@
+// Checks cross-batch ordering with a binary semaphore and batch reuse: batch1 applies add_one and signals,
+// batch2 waits on the semaphore and applies it again (result 4x+3); batch2 is then reset and records a
+// third application (8x+7). Resetting before the batch has finished must be refused.
+
+use rgpu::vk
+use rgpu::kernels
+use rgpu::memory
+
+const COUNT: u64 = 1000
+const BYTES: u64 = 4000
+const GROUPS: u64 = 16
+
+fun check_values(host: u64, label: str, mul: u32, add: u32) -> u64 {
+    mut bad: u64 = 0
+    mut i: u64 = 0
+    while i < COUNT {
+        when memory::get32(host, i * 4) != mul * (i as u32) + add {
+            bad += 1
+        }
+        i += 1
+    }
+    when bad == 0 {
+        print("{}: ok", label)
+    } else {
+        print("{}: FAIL mismatches={}", label, bad)
+    }
+    return bad
+}
+
+fun main() -> i32 {
+    gpu := vk::open()
+    when !gpu.ok() {
+        print("open failed: {}", gpu.error.clone())
+        return 1
+    }
+    mut failures: u64 = 0
+    work := gpu.buffer(BYTES)
+    when !work.ok() {
+        print("buffer failed: {}", work.error.clone())
+        return 1
+    }
+    kernel := gpu.compute_words(kernels::add_one(), 1)
+    when !kernel.ok() {
+        print("pipeline failed: {}", kernel.error.clone())
+        return 1
+    }
+    host := memory::alloc(BYTES)
+    mut i: u64 = 0
+    while i < COUNT {
+        memory::put32(host, i * 4, i as u32)
+        i += 1
+    }
+    upload_error := gpu.upload(work.handle, BYTES, host)
+    when !upload_error.is_empty() {
+        print("upload failed: {}", upload_error)
+        return 1
+    }
+
+    sem := gpu.semaphore()
+    when !sem.ok() {
+        print("semaphore failed: {}", sem.error.clone())
+        return 1
+    }
+    plan := kernel.plan()
+
+    mut batch1 := gpu.batch()
+    e1 := batch1.dispatch(plan, work.handle, BYTES, GROUPS)
+    e1b := batch1.signal_on(sem.handle)
+    e1c := batch1.submit()
+    mut batch2 := gpu.batch()
+    e2 := batch2.dispatch(plan, work.handle, BYTES, GROUPS)
+    e2b := batch2.wait_on(sem.handle)
+    e2c := batch2.submit()
+    when !e1.is_empty() || !e1b.is_empty() || !e1c.is_empty() || !e2.is_empty() || !e2b.is_empty() || !e2c.is_empty() {
+        print("chain record/submit failed: [{}] [{}] [{}] [{}] [{}] [{}]", e1, e1b, e1c, e2, e2b, e2c)
+        failures += 1
+    }
+    w2 := batch2.wait()
+    when !w2.is_empty() {
+        print("batch2 wait failed: {}", w2)
+        failures += 1
+    }
+    _ := batch1.wait()
+    down := gpu.download(work.handle, BYTES, host)
+    when !down.is_empty() {
+        print("download failed: {}", down)
+        failures += 1
+    }
+    failures += check_values(host, "semaphore chain (4x+3)", 4, 3)
+
+    // Reset before finishing must be refused: dispatch into a fresh batch, submit, reset at once.
+    mut batch3 := gpu.batch()
+    _ := batch3.dispatch(plan, work.handle, BYTES, GROUPS)
+    _ := batch3.submit()
+    early := batch3.reset()
+    when early.is_empty() {
+        print("reset before finish: FAIL (accepted)")
+        failures += 1
+    } else {
+        print("reset before finish refused: ok")
+    }
+    _ := batch3.wait()
+
+    // Reuse batch2 (waited above): reset, record a third application, submit, wait, verify 8x+7.
+    reset_error := batch2.reset()
+    when !reset_error.is_empty() {
+        print("batch2 reset failed: {}", reset_error)
+        failures += 1
+    }
+    again := batch2.dispatch(plan, work.handle, BYTES, GROUPS)
+    again_submit := batch2.submit()
+    again_wait := batch2.wait()
+    when !again.is_empty() || !again_submit.is_empty() || !again_wait.is_empty() {
+        print("reuse failed: [{}] [{}] [{}]", again, again_submit, again_wait)
+        failures += 1
+    }
+    down2 := gpu.download(work.handle, BYTES, host)
+    when !down2.is_empty() {
+        print("second download failed: {}", down2)
+        failures += 1
+    }
+    // batch3 also applied add_one once between the two checks (its dispatch was recorded and submitted):
+    // values went 4x+3 -> 8x+7 (batch3) -> 16x+15 (batch2 reuse).
+    failures += check_values(host, "batch reuse (16x+15)", 16, 15)
+
+    print("failures={}", failures)
+    return failures as i32
+}

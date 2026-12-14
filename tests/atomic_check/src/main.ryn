@@ -114,6 +114,123 @@ fun shared_check() -> u64 {
     return bad
 }
 
+
+fun ops_check() -> u64 {
+    gpu := vk::open()
+    compiled := compiler::compile(fs::read_file("../../kernels/atomic_ops.rk"))
+    when !compiled.error.is_empty() {
+        print("atomic_ops.rk: {}", compiled.error.clone())
+        return 1
+    }
+    input := gpu.buffer(IN_BYTES)
+    output := gpu.buffer(OUT_BYTES)
+    host := memory::alloc(IN_BYTES)
+    fill_input(host)
+    upload_error := gpu.upload(input.handle, IN_BYTES, host)
+    mut i: u64 = 0
+    while i < 5 {
+        memory::put32(host, i * 4, 0)
+        i += 1
+    }
+    memory::put32(host, 0, 4294967295)
+    memory::put32(host, 8, 4294967295)
+    zero_error := gpu.upload(output.handle, OUT_BYTES, host)
+    kernel := gpu.compute_words(compiled.words, compiled.bindings)
+    mut handles: Vec<u64> = Vec()
+    handles.push(input.handle)
+    handles.push(output.handle)
+    mut sizes: Vec<u64> = Vec()
+    sizes.push(IN_BYTES)
+    sizes.push(OUT_BYTES)
+    run_error := kernel.run_all(handles, sizes, GROUPS)
+    download_error := gpu.download(output.handle, OUT_BYTES, host)
+    mut bad: u64 = 0
+    when !upload_error.is_empty() || !zero_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() {
+        print("atomic_ops run errors: [{}] [{}] [{}] [{}]", upload_error, zero_error, run_error, download_error)
+        bad += 1
+    }
+    mut exp_min: u64 = 4294967295
+    mut exp_max: u64 = 0
+    mut exp_and: u64 = 4294967295
+    mut exp_or: u64 = 0
+    mut exp_sub: u64 = 0
+    mut j: u64 = 1
+    while j <= COUNT {
+        when j < exp_min { exp_min = j }
+        when j > exp_max { exp_max = j }
+        exp_and = exp_and & j
+        exp_or = exp_or | j
+        exp_sub += j
+        j += 1
+    }
+    when memory::get32(host, 0) as u64 != exp_min {
+        print("atomic_min: FAIL got={} expected={}", memory::get32(host, 0), exp_min)
+        bad += 1
+    }
+    when memory::get32(host, 4) as u64 != exp_max {
+        print("atomic_max: FAIL got={} expected={}", memory::get32(host, 4), exp_max)
+        bad += 1
+    }
+    when memory::get32(host, 8) as u64 != exp_and {
+        print("atomic_and: FAIL got={} expected={}", memory::get32(host, 8), exp_and)
+        bad += 1
+    }
+    when memory::get32(host, 12) as u64 != exp_or {
+        print("atomic_or: FAIL got={} expected={}", memory::get32(host, 12), exp_or)
+        bad += 1
+    }
+    when memory::get32(host, 16) as u64 != (4294967296 - exp_sub) % 4294967296 {
+        print("atomic_sub: FAIL got={} expected={}", memory::get32(host, 16), (4294967296 - exp_sub) % 4294967296)
+        bad += 1
+    }
+    memory::release(host)
+    return bad
+}
+
+fun local_size_check() -> u64 {
+    mut bad: u64 = 0
+    gpu := vk::open()
+    sizes: [u32; 3] = [32, 64, 256]
+    mut s: u64 = 0
+    while s < 3 {
+        local_size := sizes[s]
+        compiled := compiler::compile_with_local_size(fs::read_file("../../kernels/add_one.rk"), local_size)
+        when !compiled.error.is_empty() {
+            print("add_one local {}: {}", local_size, compiled.error.clone())
+            bad += 1
+            s += 1
+            continue
+        }
+        buffer := gpu.buffer(IN_BYTES)
+        host := memory::alloc(IN_BYTES)
+        fill_input(host)
+        upload_error := gpu.upload(buffer.handle, IN_BYTES, host)
+        kernel := gpu.compute_words(compiled.words, compiled.bindings)
+        groups := (COUNT + (local_size as u64) - 1) / (local_size as u64)
+        run_error := kernel.run(buffer.handle, IN_BYTES, groups)
+        download_error := gpu.download(buffer.handle, IN_BYTES, host)
+        mut mismatches: u64 = 0
+        mut i: u64 = 0
+        while i < COUNT {
+            when memory::get32(host, i * 4) != (2 * i + 3) as u32 {
+                mismatches += 1
+            }
+            i += 1
+        }
+        when !upload_error.is_empty() || !run_error.is_empty() || !download_error.is_empty() || mismatches != 0 {
+            print("add_one local {}: FAIL errors=[{}] [{}] [{}] mismatches={}", local_size, upload_error, run_error, download_error, mismatches)
+            bad += 1
+        }
+        memory::release(host)
+        s += 1
+    }
+    when compiler::compile_with_local_size(fs::read_file("../../kernels/add_one.rk"), 0).error.is_empty() {
+        print("local size 0 rejected: FAIL")
+        bad += 1
+    }
+    return bad
+}
+
 fun main() -> i32 {
     mut failures: u64 = 0
     failures += sum_check()
@@ -123,6 +240,14 @@ fun main() -> i32 {
     failures += shared_check()
     when failures == 0 {
         print("atomic_shared (Workgroup scope): ok")
+    }
+    failures += ops_check()
+    when failures == 0 {
+        print("atomic_ops (min/max/and/or/sub): ok")
+    }
+    failures += local_size_check()
+    when failures == 0 {
+        print("compile_with_local_size (32/64/256): ok")
     }
     bad := compiler::compile(String("kernel k(x: f32[]) {\n    prev := atomic_add(x[0], 1.0)\n}\n"))
     when bad.error.is_empty() {

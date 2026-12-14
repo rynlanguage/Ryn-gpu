@@ -23,7 +23,7 @@ use std::cstring
 use rgpu::memory
 
 // Dispatch table slots (one 8-byte function pointer each).
-const TABLE_SLOTS: u64 = 48
+const TABLE_SLOTS: u64 = 50
 const S_DESTROY_INSTANCE: u64 = 0
 const S_ENUM_PHYSICAL: u64 = 1
 const S_GET_PHYS_PROPS: u64 = 2
@@ -71,6 +71,9 @@ const S_CMD_PIPELINE_BARRIER: u64 = 43
 const S_ENUM_DEVICE_EXTS: u64 = 44
 const S_GET_DEVICE_PROC: u64 = 45
 const S_ANTI_LAG_UPDATE_AMD: u64 = 46
+const S_CREATE_SEMAPHORE: u64 = 47
+const S_DESTROY_SEMAPHORE: u64 = 48
+const S_RESET_DESC_POOL: u64 = 49
 
 // Signatures. Every argument is passed as a 64-bit integer or pointer, which is how the
 // System V and Win64 conventions pass 32-bit Vulkan arguments too.
@@ -210,7 +213,38 @@ pub struct Batch {
     pub fence: u64,
     pub next_set: u32,
     pub submitted: bool,
+    pub finished: bool,
+    // Semaphore handles recorded for submit, in lazily allocated arrays (a destructor struct may only hold
+    // scalars and raw pointers, hence no Vec here): capacity is fixed, counts are the lengths in use.
+    pub waits_raw: *u8,
+    pub waits_len: u64,
+    pub signals_raw: *u8,
+    pub signals_len: u64,
     pub error: String,
+}
+
+// A binary semaphore for ordering submissions against each other: a batch signals it at submit, a later
+// batch waits on it at submit (the wait consumes the signal, so it can be signaled again afterwards).
+#[drop(release_semaphore)]
+pub struct Semaphore {
+    pub table: *u8,
+    pub device: u64,
+    pub state: *u8,
+    pub handle: u64,
+    pub error: String,
+}
+
+extend Semaphore {
+    pub fun ok(self) -> bool {
+        return self.error.is_empty() && self.handle != 0
+    }
+}
+
+fun release_semaphore(s: Semaphore) {
+    when s.handle != 0 {
+        destroy_handle(s.table as u64, S_DESTROY_SEMAPHORE, s.device, s.handle)
+        sub_from(s.state as u64, ST_OUTSTANDING, 1)
+    }
 }
 
 // Address of entry `slot` of the table.
@@ -331,6 +365,9 @@ fun load_entry_points(table: u64, get: GetProcAddr, instance: *u8) -> bool {
     all = load_slot(table, S_WAIT_FENCES, get, instance, "vkWaitForFences") && all
     all = load_slot(table, S_RESET_FENCES, get, instance, "vkResetFences") && all
     all = load_slot(table, S_RESET_CMD, get, instance, "vkResetCommandBuffer") && all
+    all = load_slot(table, S_CREATE_SEMAPHORE, get, instance, "vkCreateSemaphore") && all
+    all = load_slot(table, S_DESTROY_SEMAPHORE, get, instance, "vkDestroySemaphore") && all
+    all = load_slot(table, S_RESET_DESC_POOL, get, instance, "vkResetDescriptorPool") && all
     _ := load_slot(table, S_ENUM_DEVICE_EXTS, get, instance, "vkEnumerateDeviceExtensionProperties")
     _ := load_slot(table, S_GET_DEVICE_PROC, get, instance, "vkGetDeviceProcAddr")
     return all
@@ -1054,6 +1091,37 @@ extend Gpu {
         return b
     }
 
+    // A binary semaphore for ordering submissions against each other (see `Batch::wait_on`/`signal_on`); pass
+    // `sem.handle` to those. Destroyed when it goes out of scope.
+    pub fun semaphore(self) -> Semaphore {
+        table := self.table as u64
+        device := self.device
+        mut sem := Semaphore {
+            table: self.table,
+            device: device,
+            state: self.state,
+            handle: 0,
+            error: String(""),
+        }
+        when !self.ok() {
+            sem.error = String("the gpu is not open")
+            return sem
+        }
+        mut arena := arena::Arena::with_capacity(256)
+        info := arena.alloc_bytes(16, 8) as u64
+        memory::zero(info, 16)
+        memory::put32(info, 0, 5)
+        out := arena.alloc_bytes(8, 8) as u64
+        create := fn_at(table, S_CREATE_SEMAPHORE) as Fn4
+        sem.error = vk_error(create(device, info, 0, out), "vkCreateSemaphore")
+        when !sem.error.is_empty() {
+            return sem
+        }
+        sem.handle = memory::get64(out, 0)
+        add_to(self.state as u64, ST_OUTSTANDING, 1)
+        return sem
+    }
+
     // An empty batch: a command buffer, a descriptor pool for its dispatches and a fence. Record into it
     // with `dispatch` and `copy`, then `submit`, then `wait`.
     pub fun batch(self) -> Batch {
@@ -1070,6 +1138,11 @@ extend Gpu {
             fence: 0,
             next_set: 0,
             submitted: false,
+            finished: false,
+            waits_raw: 0 as *u8,
+            waits_len: 0,
+            signals_raw: 0 as *u8,
+            signals_len: 0,
             error: String(""),
         }
         when !self.ok() {
@@ -1554,6 +1627,12 @@ fun wait_fence(table: u64, device: u64, fence: u64, timeout: u64) -> i32 {
 fun release_batch(b: Batch) {
     table := b.table as u64
     device := b.device
+    when !pointer_is_null(b.waits_raw) {
+        memory::release(b.waits_raw as u64)
+    }
+    when !pointer_is_null(b.signals_raw) {
+        memory::release(b.signals_raw as u64)
+    }
     when b.submitted && b.fence != 0 {
         // The GPU may still read the resources the batch names; wait before anything is destroyed.
         wait_fence(table, device, b.fence, WAIT_FOREVER)
@@ -1730,11 +1809,15 @@ extend Batch {
     }
 
     // True once the batch was submitted and the GPU has finished it. Never blocks.
-    pub fun poll(self) -> bool {
+    pub fun poll(mut self) -> bool {
         when !self.submitted {
             return false
         }
-        return wait_fence(self.table as u64, self.device, self.fence, 0) == 0
+        done := wait_fence(self.table as u64, self.device, self.fence, 0) == 0
+        when done {
+            self.finished = true
+        }
+        return done
     }
 
     // Records a dispatch of `plan` over the storage buffers `handles` (`sizes[i]` bytes each, bindings 0, 1, ...),
@@ -1820,6 +1903,39 @@ extend Batch {
     }
 
     // Ends the command buffer and submits it to the queue. Returns at once.
+    // Waits on a binary semaphore at submit (compute stage): an earlier submission must signal it, and the
+    // wait consumes the signal. Several waits and signals may be recorded per batch.
+    pub fun wait_on(mut self, sem: u64) -> String {
+        when sem == 0 {
+            return String("wait_on needs a semaphore handle")
+        }
+        when self.waits_len >= 16 {
+            return String("too many semaphore waits in one batch (max 16)")
+        }
+        when pointer_is_null(self.waits_raw) {
+            self.waits_raw = memory::alloc(128) as *u8
+        }
+        memory::put64(self.waits_raw as u64, self.waits_len * 8, sem)
+        self.waits_len += 1
+        return String("")
+    }
+
+    // Signals a binary semaphore when this batch is submitted.
+    pub fun signal_on(mut self, sem: u64) -> String {
+        when sem == 0 {
+            return String("signal_on needs a semaphore handle")
+        }
+        when self.signals_len >= 16 {
+            return String("too many semaphore signals in one batch (max 16)")
+        }
+        when pointer_is_null(self.signals_raw) {
+            self.signals_raw = memory::alloc(128) as *u8
+        }
+        memory::put64(self.signals_raw as u64, self.signals_len * 8, sem)
+        self.signals_len += 1
+        return String("")
+    }
+
     pub fun submit(mut self) -> String {
         when !self.ok() {
             return self.error.clone()
@@ -1850,8 +1966,23 @@ extend Batch {
         submit := arena.alloc_bytes(72, 8) as u64
         memory::zero(submit, 72)
         memory::put32(submit, 0, 4)
+        when self.waits_len > 0 {
+            stages := arena.alloc_bytes(128, 8) as u64
+            mut wi: u64 = 0
+            while wi < self.waits_len {
+                memory::put64(stages, wi * 8, 2048 as u64)
+                wi += 1
+            }
+            memory::put32(submit, 16, self.waits_len as u32)
+            memory::put64(submit, 24, self.waits_raw as u64)
+            memory::put64(submit, 32, stages)
+        }
         memory::put32(submit, 40, 1)
         memory::put64(submit, 48, command)
+        when self.signals_len > 0 {
+            memory::put32(submit, 56, self.signals_len as u32)
+            memory::put64(submit, 64, self.signals_raw as u64)
+        }
         queue_submit := fn_at(table, S_QUEUE_SUBMIT) as Fn4
         err = vk_error(queue_submit(self.queue, 1, submit, self.fence), "vkQueueSubmit")
         when !err.is_empty() {
@@ -1863,10 +1994,56 @@ extend Batch {
     }
 
     // Blocks until the GPU has finished the submitted batch. "" on success.
-    pub fun wait(self) -> String {
+    pub fun wait(mut self) -> String {
         when !self.submitted {
             return String("the batch was not submitted")
         }
-        return vk_error(wait_fence(self.table as u64, self.device, self.fence, WAIT_FOREVER), "vkWaitForFences")
+        err := vk_error(wait_fence(self.table as u64, self.device, self.fence, WAIT_FOREVER), "vkWaitForFences")
+        when err.is_empty() {
+            self.finished = true
+        }
+        return err
+    }
+
+    // Makes a finished batch reusable: resets its command buffer (and begins it again) and its descriptor
+    // pool, and forgets the recorded work and semaphore waits/signals. The batch must have finished first
+    // (a successful `wait`, or a `poll` that returned true).
+    pub fun reset(mut self) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        when !self.finished {
+            return String("the batch has not finished: wait for it before resetting")
+        }
+        table := self.table as u64
+        device := self.device
+        reset_cmd := fn_at(table, S_RESET_CMD) as Fn2
+        mut err := vk_error(reset_cmd(self.command, 0), "vkResetCommandBuffer")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        mut arena := arena::Arena::with_capacity(256)
+        begin := arena.alloc_bytes(32, 8) as u64
+        memory::zero(begin, 32)
+        memory::put32(begin, 0, 42)
+        begin_cmd := fn_at(table, S_BEGIN_CMD) as Fn2
+        err = vk_error(begin_cmd(self.command, begin), "vkBeginCommandBuffer")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        reset_pool := fn_at(table, S_RESET_DESC_POOL) as Fn3
+        err = vk_error(reset_pool(device, self.descriptor_pool, 0), "vkResetDescriptorPool")
+        when !err.is_empty() {
+            self.error = err.clone()
+            return err
+        }
+        self.next_set = 0
+        self.submitted = false
+        self.finished = false
+        self.waits_len = 0
+        self.signals_len = 0
+        return String("")
     }
 }

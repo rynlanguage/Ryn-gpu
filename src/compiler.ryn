@@ -165,6 +165,7 @@ pub struct Compiler {
     pub lid_var: u32,
     pub wid_var: u32,
     pub bindings: u32,
+    pub local_size: u32,
 }
 
 // The bit pattern of the f32 that `text` (a decimal float literal) denotes.
@@ -235,6 +236,7 @@ extend Compiler {
             lid_var: 0,
             wid_var: 0,
             bindings: 0,
+            local_size: 64,
         }
         c.nodes.push(node_of(0, 0))
         return c
@@ -1408,22 +1410,42 @@ extend Compiler {
         when name == String("min") { return self.gen_fmath2(node, 0) }
         when name == String("max") { return self.gen_fmath2(node, 1) }
         when name == String("clamp") { return self.gen_fclamp(node) }
-        when name == String("atomic_add") { return self.gen_atomic_add(node) }
-        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d, hash3d, sqrt, abs, floor, sin, cos, min, max, clamp, atomic_add)")
+        when name == String("atomic_add") { return self.gen_atomic_op(node, 0) }
+        when name == String("atomic_sub") { return self.gen_atomic_op(node, 1) }
+        when name == String("atomic_min") { return self.gen_atomic_op(node, 2) }
+        when name == String("atomic_max") { return self.gen_atomic_op(node, 3) }
+        when name == String("atomic_xchg") { return self.gen_atomic_op(node, 4) }
+        when name == String("atomic_and") { return self.gen_atomic_op(node, 5) }
+        when name == String("atomic_or") { return self.gen_atomic_op(node, 6) }
+        when name == String("atomic_xor") { return self.gen_atomic_op(node, 7) }
+        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d, hash3d, sqrt, abs, floor, sin, cos, min, max, clamp, atomic_add, atomic_sub, atomic_min, atomic_max, atomic_xchg, atomic_and, atomic_or, atomic_xor)")
         return Val { id: 0, ty: TY_U32 }
     }
 
-    // atomic_add(buffer[i], value) or atomic_add(shared[i], value): an OpAtomicIAdd on that element (Device
-    // scope for a storage buffer, Workgroup for a shared array), u32 only. The result is the previous value.
-    fun gen_atomic_add(mut self, node: u64) -> Val {
+    fun atomic_apply(mut self, which: u64, pointer: u32, scope: u32, value: u32) -> u32 {
+        id := when which == 0 { self.m.atomic_add(pointer, scope, value) }
+            else when which == 1 { self.m.atomic_sub(pointer, scope, value) }
+            else when which == 2 { self.m.atomic_min(pointer, scope, value) }
+            else when which == 3 { self.m.atomic_max(pointer, scope, value) }
+            else when which == 4 { self.m.atomic_xchg(pointer, scope, value) }
+            else when which == 5 { self.m.atomic_and(pointer, scope, value) }
+            else when which == 6 { self.m.atomic_or(pointer, scope, value) }
+            else { self.m.atomic_xor(pointer, scope, value) }
+        return id
+    }
+
+    // atomic_add/sub/min/max/xchg/and/or/xor(buffer[i], value) or (shared[i], value): the matching OpAtomic
+    // on that element (Device scope for a storage buffer, Workgroup for a shared array), u32 only. The result
+    // is the previous value. `which` selects the operation (0..7 as in the dispatch above).
+    fun gen_atomic_op(mut self, node: u64, which: u64) -> Val {
         n := self.nodes[node]
         when n.a == 0 || n.b == 0 || n.c != 0 {
-            self.fail_node(node, "atomic_add takes a target and a u32 value")
+            self.fail_node(node, "an atomic operation takes a target and a u32 value")
             return Val { id: 0, ty: TY_U32 }
         }
         target := self.nodes[n.a]
         when target.kind != NK_INDEX {
-            self.fail_node(node, "atomic_add target must be buffer[index] or shared[index]")
+            self.fail_node(node, "an atomic operation target must be buffer[index] or shared[index]")
             return Val { id: 0, ty: TY_U32 }
         }
         slot := self.lookup(self.tok_text(target.token))
@@ -1435,11 +1457,11 @@ extend Compiler {
         array := self.ids[slot - 1]
         elem := self.types[slot - 1]
         when kind != NAME_BUFFER && kind != NAME_SHARED {
-            self.fail_node(node, "atomic_add target must be buffer[index] or shared[index]")
+            self.fail_node(node, "an atomic operation target must be buffer[index] or shared[index]")
             return Val { id: 0, ty: TY_U32 }
         }
         when elem != TY_U32 {
-            self.fail_node(node, "atomic_add works on u32 only")
+            self.fail_node(node, "atomic operations work on u32 only")
             return Val { id: 0, ty: TY_U32 }
         }
         index := self.gen_expr(target.a)
@@ -1455,16 +1477,16 @@ extend Compiler {
             return Val { id: 0, ty: TY_U32 }
         }
         when value.ty != TY_U32 {
-            self.fail_node(node, "atomic_add value must be u32")
+            self.fail_node(node, "an atomic operation value must be u32")
             return Val { id: 0, ty: TY_U32 }
         }
         when kind == NAME_SHARED {
             pointer := self.m.shared_element(array, index.id)
-            id := self.m.atomic_add(pointer, 2, value.id)
+            id := self.atomic_apply(which, pointer, 2, value.id)
             return Val { id: id, ty: TY_U32 }
         }
         pointer := self.m.element(array, index.id)
-        id := self.m.atomic_add(pointer, 1, value.id)
+        id := self.atomic_apply(which, pointer, 1, value.id)
         return Val { id: id, ty: TY_U32 }
     }
 
@@ -1884,14 +1906,24 @@ extend Compiler {
         self.gen_block(kernel.b)
         self.m.ret()
         self.m.end_function()
-        self.m.entry_point(main, self.ifaces.clone(), 64)
+        self.m.entry_point(main, self.ifaces.clone(), self.local_size)
     }
 }
 
 // Compiles one kernel. On success `error` is empty and `words` is the SPIR-V module; `bindings` is the number of
 // storage buffers, bound at 0 .. bindings-1 in parameter order.
 pub fun compile(source: String) -> Compiled {
+    return compile_with_local_size(source, 64)
+}
+
+// As `compile`, with the workgroup size (invocations per workgroup along x) written into the module's LocalSize
+// execution mode instead of the default 64. Sizes outside 1..=1024 are rejected with an error.
+pub fun compile_with_local_size(source: String, local_size: u32) -> Compiled {
+    when local_size == 0 || local_size > 1024 {
+        return Compiled { words: Vec<u32>(), bindings: 0, error: String("workgroup size must be between 1 and 1024") }
+    }
     mut c := Compiler::new(source)
+    c.local_size = local_size
     c.lex()
     when !c.failed {
         kernel := c.parse_kernel()
